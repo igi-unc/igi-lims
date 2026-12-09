@@ -1,6 +1,6 @@
 """People's automation actions: browser session only, never a token (build spec, Contracts > LIMS API additions).
 
-Confirming a delivery, closing one unverified, withdrawing a library, bypassing a gate, pausing or resuming
+Recording a sequencing submission, confirming a delivery, closing one unverified, withdrawing a library, bypassing a gate, pausing or resuming
 automation, and launching, retrying or cancelling a run. Each needs the user or admin role (pausing: admin) and
 is recorded in the audit log, a bypass also as a bypass row. The forms that call these arrive with the LIMS pages
 (WP3); until then they take a JSON body or form fields and answer in JSON.
@@ -53,6 +53,15 @@ def action(view):
             conn.rollback()
             raise
     return wrapped
+
+
+@bp.route("/submissions", methods=("POST",))
+@writer_required
+@action
+def submit(conn, user, d):
+    """Record tubes sent for sequencing: {facility, submission?, libraries: [{lims_number, library_type, reason?,
+    facility_library_name?}]}. Returns the libraries with their output IDs for the facility's sample sheet."""
+    return {"libraries": A.submit_libraries(conn, user, d.get("facility"), d.get("libraries"), d.get("submission"))}
 
 
 @bp.route("/deliveries/<did>/confirm", methods=("POST",))

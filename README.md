@@ -420,7 +420,7 @@ config.py            ID format, runtime settings (database, storage, demo mode)
 app.py               entry point (flask / gunicorn)
 lims/schema.sql      tables
 lims/seed.py         initial code lists and derivation rules
-lims/demo.py         `flask seed-demo` / `flask demo-reset`: demonstration data and accounts
+lims/demo.py         `flask seed-demo` / `flask demo-reset` / `flask demo-submit`: demonstration data and accounts
 lims/db.py           SQLite or PostgreSQL connection; CLI commands
 lims/storage.py      attachment bytes: local directory or Supabase Storage bucket
 lims/ids.py          compose / parse / validate IDs, issue aliquots

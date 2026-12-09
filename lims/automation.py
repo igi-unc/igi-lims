@@ -19,8 +19,9 @@ import re
 from datetime import datetime, timezone
 
 import yaml
+from flask import current_app
 
-from . import audit
+from . import audit, samples as svc
 from .db import format_serial, is_postgres
 
 WORKER = "worker"           # audit actor for the token API
@@ -29,7 +30,7 @@ CONTRACT_DIR = os.path.join(os.path.dirname(__file__), "contracts")
 DELIVERY_STATES = ("receiving", "incomplete", "awaiting_association", "associated")
 WORKER_DELIVERY_STATES = ("receiving", "incomplete", "awaiting_association")
 FILE_STATES = ("landed", "verified", "mismatch", "unlisted", "promoted")
-LIBRARY_STATES = ("proposed", "confirmed", "qc_running", "eligible", "blocked", "withdrawn")
+LIBRARY_STATES = ("submitted", "proposed", "confirmed", "qc_running", "eligible", "blocked", "withdrawn")
 RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled")
 FINAL_RUN_STATES = ("succeeded", "failed", "cancelled")
 GATES = ("delivery_verification", "association_check", "qc_status", "same_person", "launch_conditions")
@@ -365,8 +366,39 @@ def upsert_files(conn, delivery_id, body):
     return delivery_detail(conn, d["id"])
 
 
+def _release_proposals(conn, delivery_id, actor, keep=()):
+    """Undo the delivery's proposals: a submitted library goes back to waiting for data; a new one is deleted."""
+    gone = []
+    for lib in conn.execute("SELECT * FROM library WHERE delivery_id=? AND state='proposed'", (delivery_id,)).fetchall():
+        if lib["id"] in keep:
+            continue
+        conn.execute("UPDATE delivery_file SET library_id=NULL WHERE library_id=?", (lib["id"],))
+        if lib["submitted_at"]:
+            conn.execute("UPDATE library SET state='submitted', delivery_id=NULL, evidence='none', state_changed_at=? WHERE id=?",
+                         (now(), lib["id"]))
+            _audit(conn, "library", lib["id"], "update", actor, before={"state": "proposed", "delivery": fmt("d", delivery_id)},
+                   after={"state": "submitted"})
+        else:
+            conn.execute("DELETE FROM library WHERE id=?", (lib["id"],))
+        gone.append(lib["id"])
+    return gone
+
+
+def _matches_submitted(conn, lib, lims_number, library_type):
+    """A proposal or confirmation that names a submitted library may repeat its tube and type, not change them."""
+    problems = []
+    if lims_number is not None:
+        own = _row(conn, "SELECT serial FROM sample WHERE sample_id=?", (lib["sample_id"],))
+        if str(lims_number).zfill(6) not in (format_serial(own["serial"]), _submitted_tube(conn, lib)):
+            problems.append(f"library {lib['id']} was submitted for tube {_submitted_tube(conn, lib)}")
+    if library_type is not None and library_type != lib["library_type"]:
+        problems.append(f"library {lib['id']} was submitted as {lib['library_type']}")
+    return problems
+
+
 def put_proposals(conn, delivery_id, body):
-    """Replace the delivery's proposed libraries. Proposals may leave the tube or the type empty."""
+    """Replace the delivery's proposals. A proposal names a submitted library (library_id, found by its output ID, or
+    by tube and type), or proposes a new one, possibly leaving the tube or the type empty."""
     d = _delivery_row(conn, delivery_id)
     props = body.get("proposals") if isinstance(body, dict) else None
     if not isinstance(props, list) or set(body) != {"proposals"}:
@@ -374,14 +406,14 @@ def put_proposals(conn, delivery_id, body):
     if d["state"] == "associated":
         raise Conflict("the delivery was confirmed; proposals can no longer change")
     files = {f["incoming_path"]: f for f in conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],))}
-    problems, seen, resolved = [], set(), []
+    problems, seen, resolved, named = [], set(), [], set()
     types = library_types()
     for i, p in enumerate(props):
         q = f"proposals[{i}]"
         if not isinstance(p, dict):
             problems.append(f"{q} must be an object")
             continue
-        extra = set(p) - {"files", "lims_number", "library_type", "output_id", "evidence"}
+        extra = set(p) - {"files", "lims_number", "library_type", "output_id", "evidence", "library_id"}
         missing = {"files", "lims_number", "library_type", "evidence"} - set(p)
         if extra or missing:
             problems.append(f"{q}: " + "; ".join(filter(None, ["unknown " + ", ".join(sorted(extra)) if extra else "",
@@ -399,8 +431,20 @@ def put_proposals(conn, delivery_id, body):
             elif not files[path]["is_reads"]:
                 problems.append(f"{q}: file {path!r} is not reads; reports and sample sheets stay with the delivery")
             seen.add(path)
+        target = None
+        if p.get("library_id") is not None:
+            lid = p["library_id"]
+            target = _row(conn, "SELECT * FROM library WHERE id=?", (lid,)) if isinstance(lid, int) and not isinstance(lid, bool) else None
+            open_here = target is not None and (target["state"] == "submitted" or
+                                                (target["state"] == "proposed" and target["delivery_id"] == d["id"]))
+            if not open_here or lid in named:
+                problems.append(f"{q}.library_id is not a submitted library waiting for data")
+                target = None
+            else:
+                named.add(lid)
+                problems += [f"{q}: {x}" for x in _matches_submitted(conn, target, p["lims_number"], p["library_type"])]
         tube = None
-        if p["lims_number"] is not None:
+        if p["lims_number"] is not None and target is None:
             tube = _tube_by_number(conn, p["lims_number"])
             if tube is None or tube["deleted_at"]:
                 problems.append(f"{q}.lims_number does not name a tube in the LIMS")
@@ -410,26 +454,29 @@ def put_proposals(conn, delivery_id, body):
             problems.append(f"{q}.output_id must look like SQ00012")
         if p["evidence"] not in EVIDENCE:
             problems.append(f"{q}.evidence must be one of " + ", ".join(EVIDENCE))
-        resolved.append((p, tube))
+        resolved.append((p, tube, target))
     if problems:
         raise Invalid(problems)
-    old = [r["id"] for r in conn.execute("SELECT id FROM library WHERE delivery_id=? AND state='proposed'", (d["id"],))]
-    for lid in old:
-        conn.execute("UPDATE delivery_file SET library_id=NULL WHERE library_id=?", (lid,))
-        conn.execute("DELETE FROM library WHERE id=?", (lid,))
+    released = _release_proposals(conn, d["id"], WORKER)
     out = []
-    for p, tube in resolved:
-        cur = conn.execute("INSERT INTO library(delivery_id, sample_id, library_type, output_id, evidence, state) "
-                           "VALUES (?,?,?,?,?,'proposed')",
-                           (d["id"], tube["sample_id"] if tube else None, p["library_type"], p.get("output_id"), p["evidence"]))
+    for p, tube, target in resolved:
+        if target is not None:
+            conn.execute("UPDATE library SET state='proposed', delivery_id=?, evidence=?, state_changed_at=? WHERE id=?",
+                         (d["id"], p["evidence"], now(), target["id"]))
+            lid = target["id"]
+        else:
+            lid = conn.execute("INSERT INTO library(delivery_id, sample_id, library_type, output_id, evidence, state) "
+                               "VALUES (?,?,?,?,?,'proposed')",
+                               (d["id"], tube["sample_id"] if tube else None, p["library_type"], p.get("output_id"),
+                                p["evidence"])).lastrowid
         for path in p["files"]:
-            conn.execute("UPDATE delivery_file SET library_id=? WHERE delivery_id=? AND incoming_path=?",
-                         (cur.lastrowid, d["id"], path))
-        out.append(cur.lastrowid)
-    _audit(conn, "library", fmt("d", d["id"]), "propose", WORKER, before={"proposed_library_ids": old},
-           after={"proposed": [{"library_id": lid, "lims_number": p["lims_number"], "library_type": p["library_type"],
-                                "files": len(p["files"]), "evidence": p["evidence"]} for lid, (p, _) in zip(out, resolved)]})
-    return [library_dict(conn, _row(conn, "SELECT * FROM library WHERE id=?", (lid,))) for lid in out]
+            conn.execute("UPDATE delivery_file SET library_id=? WHERE delivery_id=? AND incoming_path=?", (lid, d["id"], path))
+        out.append(lid)
+    _audit(conn, "library", fmt("d", d["id"]), "propose", WORKER, before={"released": released},
+           after={"proposed": [{"library_id": lid, "submitted": t is not None, "lims_number": p["lims_number"],
+                                "library_type": p["library_type"], "files": len(p["files"]), "evidence": p["evidence"]}
+                               for lid, (p, _, t) in zip(out, resolved)]})
+    return [library_dict(conn, _library_row(conn, lid)) for lid in out]
 
 
 # ------------------------------------------------------------------ libraries
@@ -491,6 +538,16 @@ def _runs_using(conn, library_id):
     return [r["run_id"] for r in conn.execute("SELECT run_id FROM workflow_run_input WHERE library_id=? ORDER BY run_id", (library_id,))]
 
 
+def _submitted_tube(conn, lib):
+    """The tube handed over: the LIB tube itself when made in-house, its parent when the facility made it."""
+    if not lib["sample_id"]:
+        return None
+    s = _row(conn, "SELECT serial, parent_id FROM sample WHERE sample_id=?", (lib["sample_id"],))
+    if lib["made_by"] == "facility" and s["parent_id"]:
+        s = _row(conn, "SELECT serial, parent_id FROM sample WHERE sample_id=?", (s["parent_id"],))
+    return format_serial(s["serial"])
+
+
 def library_dict(conn, lib):
     tube = _row(conn, "SELECT serial, participant_id FROM sample WHERE sample_id=?", (lib["sample_id"],)) if lib["sample_id"] else None
     lt = library_types().get(lib["library_type"]) if lib["library_type"] else None
@@ -499,7 +556,9 @@ def library_dict(conn, lib):
     flagged = [fmt("r", r["id"]) for r in conn.execute(
         "SELECT r.id FROM workflow_run r JOIN workflow_run_input i ON i.run_id = r.id WHERE i.library_id=? AND r.flagged=1 "
         "ORDER BY r.id", (lib["id"],))]
-    return {"library_id": lib["id"], "delivery_id": fmt("d", lib["delivery_id"]),
+    return {"library_id": lib["id"], "delivery_id": fmt("d", lib["delivery_id"]) if lib["delivery_id"] else None,
+            "submitted_tube": _submitted_tube(conn, lib), "made_by": lib["made_by"], "facility": lib["facility"],
+            "submission": lib["submission_code"], "submitted_at": lib["submitted_at"],
             "participant": tube["participant_id"] if tube else None,
             "lims_number": format_serial(tube["serial"]) if tube else None,
             "library_type": lib["library_type"], "output_id": lib["output_id"], "tag": lt["tag"] if lt else None,
@@ -1017,6 +1076,138 @@ def _next_output_id(conn):
             return oid
 
 
+def _initials(conn, user):
+    r = _row(conn, "SELECT initials FROM account WHERE username=?", (user,))
+    return r["initials"] if r else None
+
+
+def source_material(conn, sample_id):
+    """What a library was made from (decision W5): walk up from the LIB record past LIB and CDN steps."""
+    s = _row(conn, "SELECT sample_id, material_code, parent_id FROM sample WHERE sample_id=?", (sample_id,))
+    while s is not None and s["material_code"] in ("LIB", "CDN") and s["parent_id"]:
+        s = _row(conn, "SELECT sample_id, material_code, parent_id FROM sample WHERE sample_id=?", (s["parent_id"],))
+    return s["material_code"] if s else None
+
+
+def specimen_role(conn, tube):
+    """T or N from the tube's specimen (decision W2), with per-cohort additions (AML blood is tumor)."""
+    cfg = current_app.config
+    tumor = set(cfg.get("TUMOR_SPECIMENS", ())) | set(cfg.get("TUMOR_SPECIMENS_BY_COHORT", {}).get(tube["cohort_code"], ()))
+    return "T" if tube["specimen_code"] in tumor else "N"
+
+
+def type_disagreements(conn, tube, lt):
+    """Why this tube does not suit this library type: what the library was made from, and tumor or normal."""
+    out = []
+    src = source_material(conn, tube["sample_id"])
+    if src not in lt["source_materials"]:
+        out.append(f"{lt['code']} sequences {' or '.join(lt['source_materials'])}, but tube {format_serial(tube['serial'])} "
+                   f"comes from {src}")
+    role = specimen_role(conn, tube)
+    if role != lt["role"]:
+        out.append(f"{lt['code']} is a {'tumor' if lt['role'] == 'T' else 'normal'} type, but tube "
+                   f"{format_serial(tube['serial'])} is from a {'tumor' if role == 'T' else 'normal'} specimen ({tube['specimen_code']})")
+    return out
+
+
+def _lib_in_use(conn, sample_id, except_id=None):
+    return _row(conn, "SELECT id FROM library WHERE sample_id=? AND state NOT IN ('withdrawn','proposed') AND id <> ?",
+                (sample_id, except_id or 0)) is not None
+
+
+def _lib_record(conn, tube, lt, user, facility, note):
+    """(LIB sample ID, made_by). A LIB tube is the library itself (made in-house); any other tube gets a LIB record
+    derived from it, held by the facility that makes the library (decision W5)."""
+    if tube["material_code"] == "LIB":
+        return tube["sample_id"], "igi"
+    stamp = now()
+    payload = {"parent_id": tube["sample_id"], "fraction": tube["fraction_code"], "material": "LIB", "count": 1,
+               "created_by": _initials(conn, user), "created_datetime": stamp[:16], "status": "Shipped",
+               "quantity": None, "unit": "NA", "freezer": "NA", "rack": "NA", "box": "NA", "position": "NA",
+               "sop_code": "NA", "biobank_source": tube["biobank_source"] or "IH",
+               "notes": f"{lt['code']} library made by {facility}. {note}".strip()}
+    try:
+        made, violations = svc.create_samples(conn, payload)
+    except ValueError as e:
+        raise Invalid(f"cannot record the library for tube {format_serial(tube['serial'])}: {e}")
+    if violations and all(v.startswith("Parent status is") for v in violations):
+        # the extract is often used up making the library; that is no reason to refuse the record
+        made, violations = svc.create_samples(conn, payload, force=True,
+                                              reason=f"library record for an extract used up at {facility}")
+    elif violations:
+        raise Invalid(f"cannot record a library made from tube {format_serial(tube['serial'])}: " + "; ".join(violations))
+    return made[0], "facility"
+
+
+def submit_libraries(conn, user, facility, libraries, submission=None, custody=True):
+    """Record tubes sent for sequencing (decision W3). `libraries`: [{lims_number, library_type, reason?,
+    facility_library_name?}]. lims_number is the tube handed over: a LIB tube (made in-house) or the tube the facility
+    makes the library from. Each library gets a LIB record, an output ID and state submitted. A tube that does not suit
+    the type (what it was made from, tumor or normal) needs a reason. Returns the libraries."""
+    facility = (facility or "").strip()
+    problems = []
+    if not facility or len(facility) > 64:
+        problems.append("name the facility the tubes go to, e.g. HTSF")
+    submission = (submission or "").strip() or None
+    if submission and len(submission) > 64:
+        problems.append("the submission code is longer than 64 characters")
+    if not isinstance(libraries, list) or not libraries:
+        problems.append("list at least one library")
+        libraries = []
+    types, plan, lib_tubes = library_types(), [], set()
+    for i, lib in enumerate(libraries):
+        q = f"library {i + 1}"
+        if not isinstance(lib, dict):
+            problems.append(f"{q} must be an object")
+            continue
+        ln = str(lib.get("lims_number") or "").strip()
+        tube = _tube_by_number(conn, ln.zfill(6)) if ln.isdigit() and len(ln) <= 6 else None
+        lt = types.get(lib.get("library_type"))
+        if tube is None or tube["deleted_at"]:
+            problems.append(f"{q}: LIMS number {lib.get('lims_number')!r} names no tube")
+        if lt is None:
+            problems.append(f"{q}: choose a library type")
+        reason = (lib.get("reason") or "").strip()
+        why = type_disagreements(conn, tube, lt) if tube is not None and lt is not None else []
+        if why and not reason:
+            problems.append(f"{q}: " + "; ".join(why) + ". Give a reason to submit it anyway")
+        if tube is not None and tube["material_code"] == "LIB":
+            if tube["sample_id"] in lib_tubes or _lib_in_use(conn, tube["sample_id"]):
+                problems.append(f"{q}: LIB tube {format_serial(tube['serial'])} already holds a library; a second library "
+                                "from the same tube is a new LIB tube")
+            lib_tubes.add(tube["sample_id"])
+        name = (lib.get("facility_library_name") or "").strip() or None
+        plan.append((tube, lt, why, reason, name))
+    if problems:
+        raise Invalid(problems)
+    stamp, out, handed = now(), [], {}
+    for tube, lt, why, reason, name in plan:
+        note = f"Submission {submission}." if submission else ""
+        lib_sid, made_by = _lib_record(conn, tube, lt, user, facility, note)
+        oid = _next_output_id(conn)
+        cur = conn.execute(
+            "INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, made_by, facility, submission_code, "
+            "facility_library_name, submitted_by, submitted_at, association_disagreement) VALUES (?,?,?,'submitted',?,?,?,?,?,?,?,?)",
+            (lib_sid, lt["code"], oid, stamp, made_by, facility, submission, name, user, stamp, 1 if why else 0))
+        lid = cur.lastrowid
+        _audit(conn, "library", lid, "submit", user, after={"state": "submitted", "library_type": lt["code"], "output_id": oid,
+                                                           "made_by": made_by, "facility": facility, "submission": submission})
+        if why:
+            _bypass(conn, user, "association_check", "library", lid, reason)
+        handed.setdefault(tube["sample_id"], []).append(f"{lt['code']} ({oid})")
+        out.append(lid)
+    if custody:
+        initials = _initials(conn, user)
+        for sample_id, what in handed.items():
+            cur = conn.execute(
+                "INSERT INTO custody_event(sample_id, event_datetime, from_party, to_party, purpose, initials, notes, recorded_by) "
+                "VALUES (?,?,?,?,?,?,?,?)", (sample_id, stamp[:16], "IGI", facility, "SEQ", initials,
+                                             (f"Submission {submission}: " if submission else "Sequencing: ") + ", ".join(what), user))
+            _audit(conn, "custody_event", cur.lastrowid, "insert", user,
+                   after={"sample_id": sample_id, "to_party": facility, "purpose": "SEQ"})
+    return [library_dict(conn, _library_row(conn, lid)) for lid in out]
+
+
 def canonical_name(sample_id, tag, output_id, incoming_path):
     """Nomenclature v2.3 Section 6: <sample ID>_<tag>_<output ID>, then whatever the run added. When the vendor's name
     carries the output ID, what follows it is the run's part; otherwise the whole original name is kept after an
@@ -1028,20 +1219,20 @@ def canonical_name(sample_id, tag, output_id, incoming_path):
 
 
 def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
-    """A person's confirmation of a whole delivery: for each library its files, tube (LIMS number) and type.
-    `libraries`: [{library_id?, files: [incoming_path], lims_number, library_type, output_id?, reason?}].
-    `ignored`: reads files that belong to no library. A tube whose material the type does not accept needs a reason
-    (association-check bypass). Returns {delivery, libraries, tasks}."""
+    """A person's confirmation of a whole delivery: which library each group of reads files belongs to.
+    `libraries`: [{library_id?, files: [incoming_path], lims_number?, library_type?, output_id?, reason?}].
+    A library_id of a submitted library (proposed here or still waiting) keeps its LIB record, type and output ID.
+    Without one, or for the worker's proposal of a new library, lims_number and library_type say what it is: the LIMS
+    records the LIB (decision W5) and issues an output ID; a tube that does not suit the type needs a reason.
+    `ignored`: reads files that belong to no library. Returns {delivery, libraries, tasks}."""
     d = _delivery_row(conn, delivery_id)
     if d["state"] != "awaiting_association":
         raise Conflict("the delivery is not ready to confirm" if d["state"] != "associated" else "the delivery is already confirmed")
     files = {f["incoming_path"]: f for f in conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],))}
     if not isinstance(libraries, list) or not libraries:
         raise Invalid("confirm at least one library")
-    problems, used, plan = [], set(), []
+    problems, used, plan, kept, out_ids = [], set(), [], set(), set()
     types = library_types()
-    proposed = {r["id"] for r in conn.execute("SELECT id FROM library WHERE delivery_id=? AND state='proposed'", (d["id"],))}
-    reused, out_ids = set(), set()
     for i, lib in enumerate(libraries):
         q = f"library {i + 1}"
         if not isinstance(lib, dict):
@@ -1050,6 +1241,7 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
         fl = lib.get("files") or []
         if not isinstance(fl, list) or not fl:
             problems.append(f"{q} has no files")
+            fl = []
         for path in fl:
             if path not in files:
                 problems.append(f"{q}: {path!r} is not in this delivery")
@@ -1058,34 +1250,45 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
             elif not files[path]["is_reads"]:
                 problems.append(f"{q}: {path!r} is not reads")
             used.add(path)
-        ln = str(lib.get("lims_number") or "").strip()
-        tube = _tube_by_number(conn, ln.zfill(6)) if ln.isdigit() and len(ln) <= 6 else None
+        ln = str(lib.get("lims_number") or "").strip() or None
+        ltype = lib.get("library_type") or None
+        row = None
+        if lib.get("library_id") is not None:
+            row = _row(conn, "SELECT * FROM library WHERE id=?", (lib["library_id"],)) if isinstance(lib["library_id"], int) else None
+            usable = row is not None and (row["state"] == "submitted" or
+                                          (row["state"] == "proposed" and row["delivery_id"] == d["id"]))
+            if not usable or row["id"] in kept:
+                problems.append(f"{q}: library {lib['library_id']} is not open for this delivery")
+                row = None
+            else:
+                kept.add(row["id"])
+        if row is not None and row["submitted_at"]:            # a submitted library: fixed tube, type and output ID
+            problems += [f"{q}: {x}" for x in _matches_submitted(conn, row, ln, ltype)]
+            plan.append({"files": fl, "row": row, "submitted": True})
+            continue
+        tube = _tube_by_number(conn, ln.zfill(6)) if ln and ln.isdigit() and len(ln) <= 6 else None
+        if tube is None and row is not None and not ln and row["sample_id"]:
+            tube = _row(conn, "SELECT * FROM sample WHERE sample_id=?", (row["sample_id"],))
+        lt = types.get(ltype or (row["library_type"] if row is not None else None))
         if tube is None or tube["deleted_at"]:
-            problems.append(f"{q}: LIMS number {lib.get('lims_number')!r} names no tube")
-        lt = types.get(lib.get("library_type"))
+            problems.append(f"{q}: give the LIMS number of the tube sequenced")
         if lt is None:
             problems.append(f"{q}: choose a library type")
-        lid = lib.get("library_id")
-        if lid is not None:
-            if lid not in proposed or lid in reused:
-                problems.append(f"{q}: library {lid} is not an open proposal of this delivery")
-            reused.add(lid)
-        oid = lib.get("output_id") or None
-        if oid is None and lid in proposed:            # a kept proposal keeps the output ID the vendor's file names carry
-            oid = _row(conn, "SELECT output_id FROM library WHERE id=?", (lid,))["output_id"]
+        if tube is not None and tube["material_code"] == "LIB" and _lib_in_use(conn, tube["sample_id"]):
+            problems.append(f"{q}: LIB tube {format_serial(tube['serial'])} already holds a library")
+        reason = (lib.get("reason") or "").strip()
+        why = type_disagreements(conn, tube, lt) if tube is not None and lt is not None else []
+        if why and not reason:
+            problems.append(f"{q}: " + "; ".join(why) + ". Give a reason to confirm it anyway")
+        oid = lib.get("output_id") or (row["output_id"] if row is not None else None)
         if oid is not None:
             if not _is("output_id", oid):
                 problems.append(f"{q}: output ID {oid!r} must look like SQ00012")
             elif oid in out_ids or _row(conn, "SELECT 1 FROM library WHERE output_id=? AND state <> 'proposed'", (oid,)):
                 problems.append(f"{q}: output ID {oid} is already used; output IDs are never reused")
             out_ids.add(oid)
-        disagree, reason = False, (lib.get("reason") or "").strip()
-        if tube is not None and lt is not None and tube["material_code"] not in lt["accepted_materials"]:
-            disagree = True
-            if not reason:
-                problems.append(f"{q}: tube {format_serial(tube['serial'])} is {tube['material_code']}, which "
-                                f"{lt['code']} does not expect ({', '.join(lt['accepted_materials'])}); give a reason to confirm it")
-        plan.append({"lib": lib, "tube": tube, "lt": lt, "lid": lid, "oid": oid, "disagree": disagree, "reason": reason})
+        plan.append({"files": fl, "row": row, "submitted": False, "tube": tube, "lt": lt, "oid": oid, "why": why,
+                     "reason": reason})
     ignored = list(ignored or [])
     for path in ignored:
         if path not in files:
@@ -1097,69 +1300,66 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
         problems.append(f"{len(unplaced)} reads file(s) belong to no library and are not marked ignored")
     if any(f["state"] != "promoted" for f in files.values()):
         problems.append("every file must be promoted first")
-    for p in plan:
-        if p["tube"] is None:
-            continue
-        for path in p["lib"].get("files") or []:
-            uri = files[path]["data_uri"] if path in files else None
-            other = _row(conn, "SELECT s.serial FROM data_file f JOIN sample s USING(sample_id) WHERE f.uri=? "
-                               "AND f.deleted_at IS NULL", (uri,)) if uri else None
-            if other:
-                problems.append(f"{path!r} is already linked to tube {format_serial(other['serial'])}")
+    for path in used:
+        uri = files[path]["data_uri"] if path in files else None
+        other = _row(conn, "SELECT s.serial FROM data_file f JOIN sample s USING(sample_id) WHERE f.uri=? "
+                           "AND f.deleted_at IS NULL", (uri,)) if uri else None
+        if other:
+            problems.append(f"{path!r} is already linked to tube {format_serial(other['serial'])}")
     if problems:
         raise Invalid(problems)
 
     stamp = now()
-    for lid in proposed - reused:                      # proposals the person did not keep
-        conn.execute("UPDATE delivery_file SET library_id=NULL WHERE library_id=?", (lid,))
-        conn.execute("DELETE FROM library WHERE id=?", (lid,))
-        _audit(conn, "library", lid, "delete", user, before={"state": "proposed"}, reason="not kept at confirmation")
+    _release_proposals(conn, d["id"], user, keep=kept)
     conn.execute("UPDATE delivery_file SET library_id=NULL WHERE delivery_id=?", (d["id"],))
     codes = {(r["category"], r["code"]) for r in conn.execute(
         "SELECT category, code FROM code_list WHERE category IN ('assay','platform') AND active=1")}
     done, tasks = [], []
     for p in plan:
-        tube, lt = p["tube"], p["lt"]
-        oid = p["oid"] or _next_output_id(conn)
-        values = (tube["sample_id"], lt["code"], oid, "confirmed", stamp, user, stamp, 1 if p["disagree"] else 0)
-        if p["lid"] is not None:
-            before = _library_row(conn, p["lid"])
-            conn.execute("UPDATE library SET sample_id=?, library_type=?, output_id=?, state=?, state_changed_at=?, "
-                         "confirmed_by=?, confirmed_at=?, association_disagreement=? WHERE id=?", values + (p["lid"],))
-            lid = p["lid"]
-            _audit(conn, "library", lid, "confirm", user,
-                   before={"state": "proposed", "lims_number": format_serial(_row(conn, "SELECT serial FROM sample WHERE sample_id=?",
-                                                                                   (before["sample_id"],))["serial"])
-                           if before["sample_id"] else None, "library_type": before["library_type"]},
-                   after={"state": "confirmed", "lims_number": format_serial(tube["serial"]), "library_type": lt["code"],
-                          "output_id": oid})
+        if p["submitted"]:
+            lib = p["row"]
+            conn.execute("UPDATE library SET state='confirmed', delivery_id=?, state_changed_at=?, confirmed_by=?, confirmed_at=? "
+                         "WHERE id=?", (d["id"], stamp, user, stamp, lib["id"]))
+            lid, lt, oid, lib_sid = lib["id"], types[lib["library_type"]], lib["output_id"], lib["sample_id"]
+            _audit(conn, "library", lid, "confirm", user, before={"state": lib["state"]},
+                   after={"state": "confirmed", "delivery": fmt("d", d["id"])})
         else:
-            cur = conn.execute("INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, confirmed_by, "
-                               "confirmed_at, association_disagreement, delivery_id, evidence) VALUES (?,?,?,?,?,?,?,?,?,'none')",
-                               values + (d["id"],))
-            lid = cur.lastrowid
+            lt, tube = p["lt"], p["tube"]
+            lib_sid, made_by = _lib_record(conn, tube, lt, user, d["vendor_code"], f"Found in delivery {fmt('d', d['id'])}.")
+            oid = p["oid"] or _next_output_id(conn)
+            vals = (lib_sid, lt["code"], oid, stamp, made_by, d["vendor_code"], user, stamp, 1 if p["why"] else 0)
+            if p["row"] is not None:
+                lid = p["row"]["id"]
+                conn.execute("UPDATE library SET sample_id=?, library_type=?, output_id=?, state='confirmed', state_changed_at=?, "
+                             "made_by=?, facility=?, confirmed_by=?, confirmed_at=?, association_disagreement=? WHERE id=?",
+                             vals + (lid,))
+            else:
+                lid = conn.execute("INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, made_by, "
+                                   "facility, confirmed_by, confirmed_at, association_disagreement, delivery_id) "
+                                   "VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?)", vals + (d["id"],)).lastrowid
             _audit(conn, "library", lid, "confirm", user,
                    after={"state": "confirmed", "lims_number": format_serial(tube["serial"]), "library_type": lt["code"],
-                          "output_id": oid})
-        if p["disagree"]:
-            _bypass(conn, user, "association_check", "library", lid, p["reason"])
+                          "output_id": oid, "made_by": made_by, "submitted": False})
+            if p["why"]:
+                _bypass(conn, user, "association_check", "library", lid, p["reason"])
         assay = lt["assay"] if ("assay", lt["assay"]) in codes else None
         platform = lt["platform"] if ("platform", lt["platform"]) in codes else None
-        for path in p["lib"]["files"]:
+        for path in p["files"]:
             f = files[path]
-            name = canonical_name(tube["sample_id"], lt["tag"], oid, path)
-            conn.execute("UPDATE delivery_file SET library_id=?, canonical_name=?, ignored=0 WHERE id=?", (lid, name, f["id"]))
+            conn.execute("UPDATE delivery_file SET library_id=?, canonical_name=?, ignored=0 WHERE id=?",
+                         (lid, canonical_name(lib_sid, lt["tag"], oid, path), f["id"]))
             cur = conn.execute("INSERT INTO data_file(sample_id, uri, assay_code, platform_code, checksum_md5, notes, "
                                "library_id, recorded_by) VALUES (?,?,?,?,?,?,?,?)",
-                               (tube["sample_id"], f["data_uri"], assay, platform, f["computed_md5"] or f["vendor_md5"],
-                                f"Delivery {fmt('d', d['id'])}, library L{lid}, {lt['code']}"
+                               (lib_sid, f["data_uri"], assay, platform, f["computed_md5"] or f["vendor_md5"],
+                                f"Delivery {fmt('d', d['id'])}, library L{lid} ({oid}), {lt['code']}"
                                 + ("" if f["computed_md5"] else " (checksum from the vendor; not verified)"), lid, user))
             _audit(conn, "data_file", cur.lastrowid, "insert", user,
                    after={"library_id": lid, "delivery": fmt("d", d["id"]), "md5": f["computed_md5"]})
         done.append(lid)
-        part = tube["participant_id"]
+        part = _participant_of(conn, lib_sid)
         dup = _row(conn, "SELECT count(*) AS n FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE "
-                         "s.participant_id=? AND l.library_type=? AND l.state NOT IN ('proposed','withdrawn')", (part, lt["code"]))["n"]
+                         "s.participant_id=? AND l.library_type=? AND l.state NOT IN ('submitted','proposed','withdrawn')",
+                   (part, lt["code"]))["n"]
         if dup > 1:
             t, created = open_task(conn, {"kind": "duplicate_library_type", "subject": {"type": "participant", "id": part},
                                           "dedupe_key": f"duplicate_library_type:{part.lower()}:{lt['code']}",

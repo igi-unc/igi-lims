@@ -11,12 +11,20 @@ library proposals, workflow runs, tasks and Slack notices here. The contract is 
 | `vendor` | vendor credential (created on its first delivery) |
 | `delivery` | top-level folder a vendor uploads: `receiving`, `incomplete`, `awaiting_association`, `associated` |
 | `delivery_file` | uploaded object: `landed`, `verified`, `mismatch`, `unlisted`, `promoted` |
-| `library` | sequenced library: `proposed`, `confirmed`, `qc_running`, `eligible`, `blocked`, `withdrawn` |
+| `library` | sequenced library, always a LIB record: `submitted`, `proposed`, `confirmed`, `qc_running`, `eligible`, `blocked`, `withdrawn` |
 | `workflow_run`, `workflow_run_input` | launch, with its fixed input libraries |
 | `task` | thing a person must do; one open task per dedupe key |
 | `bypass` | gate a person bypassed, with the reason; never edited |
 | `notification`, `notification_subscription` | Slack notice claimed by the worker; who gets mentioned |
 | `automation_state` | the pause switch and the run limit override |
+
+Every library is a LIB tube record (materials `LIB` and `CDN` join the material list). A LIB tube
+made in-house is the library. When the facility makes it, the LIMS records a LIB derived from the tube
+handed over, held there (status Shipped). The library type is checked against what the library was
+made from, walking up past LIB and CDN steps (`source_materials` in the contract), and against tumor or
+normal from the tube's specimen (`TUMOR_SPECIMENS`, plus `TUMOR_SPECIMENS_BY_COHORT`: AML blood and
+marrow are tumor). Output IDs (`SQnnnnn`) are issued once and never reused. QC results are posted on
+the library's own LIMS number.
 
 `account.slack_user_id` and `data_file.library_id` are new columns. `library_type` is a code list
 loaded at `flask init-db` from `lims/contracts/library_types.yaml`, a copy of igi-automaton's.
@@ -33,7 +41,8 @@ fields and answer in JSON:
 
 | Route | Role | What it does |
 | --- | --- | --- |
-| `POST /deliveries/<d-id>/confirm` | user, admin | Confirm every library of a delivery: files, LIMS number, library type. A tube whose material the type does not accept needs a `reason` (an association-check bypass). Issues output IDs, sets each file's v2.3 `canonical_name`, adds `data_file` rows. |
+| `POST /submissions` | user, admin | Record tubes sent for sequencing (`facility`, optional `submission` code, `libraries: [{lims_number, library_type, reason?, facility_library_name?}]`). Creates each LIB record, issues its output ID for the sample sheet, records the hand-off; state `submitted`. A tube that does not suit the type needs a `reason` (an association-check bypass). |
+| `POST /deliveries/<d-id>/confirm` | user, admin | Confirm every library of a delivery: files plus a submitted `library_id`, or a LIMS number and library type for data that came without a submission (the LIMS then records the LIB and issues the output ID, with the same checks). Sets each file's v2.3 `canonical_name` (`<LIB sample ID>_<tag>_<output ID>...`), adds `data_file` rows. |
 | `POST /deliveries/<d-id>/close` | user, admin | Close a delivery without full verification (`reason`); the worker then promotes what is there. |
 | `POST /libraries/<id>/withdraw` | user, admin | Undo an association (`reason`). Flags the runs that used it; the files stay in the bucket. |
 | `POST /libraries/<id>/bypass` | user, admin | Admit a blocked library past a failed QC status or same-person check (`gate`, `reason`). |

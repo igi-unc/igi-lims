@@ -29,7 +29,9 @@ Demonstration data, attributed to an existing account (non-destructive; refuses 
 participant that already exists):
 
 ```
-flask --app app seed-demo --stage submitted     # every extract handed to sequencing, no data files yet
+flask --app app seed-demo --stage submitted     # every extract handed to sequencing, no data files yet;
+                                                # P105/P106 libraries recorded as submitted to HTSF
+flask --app app demo-submit                     # those submissions, for a database seeded before them
 flask --app app seed-demo                       # also data files and sequencing QC
 ```
 

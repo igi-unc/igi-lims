@@ -21,16 +21,29 @@ def worker(app, monkeypatch):
 
 @pytest.fixture
 def tubes(app, alice):
-    """P101 tubes: a CPU parent and three extracts. Returns {name: LIMS number}."""
+    """P101 tubes: a tumor CPU parent, three extracts and an in-house LIB; blood PBMC DNA (key N-DNA).
+    Returns {name: LIMS number}."""
     cid = new_collection(alice)
     add_tubes(alice, cid)
     cpu = sid("PF", "PFM", "CPU", 1)
     derive(alice, cpu, fraction="TUM", material="DNA")
     derive(alice, cpu, fraction="TUM", material="RNA")
     derive(alice, cpu, fraction="TUM", material="HMD")
+    derive(alice, sid("PF", "TUM", "DNA", 1), fraction="TUM", material="LIB")
+    pb = new_collection(alice, specimen_code="PB")
+    add_tubes(alice, pb, fraction="PBM")
+    derive(alice, sid("PB", "PBM", "CPU", 1), fraction="PBM", material="DNA")
     with app.app_context():
-        rows = get_db().execute("SELECT sample_id, material_code, serial FROM sample").fetchall()
-    return {r["material_code"]: f"{r['serial']:06d}" for r in rows}
+        rows = get_db().execute("SELECT specimen_code, material_code, serial FROM sample").fetchall()
+    out = {(r["material_code"] if r["specimen_code"] == "PF" else "N-" + r["material_code"]): f"{r['serial']:06d}" for r in rows}
+    assert len(out) == 7, out
+    return out
+
+
+def lib_sample(app, library_id):
+    with app.app_context():
+        return get_db().execute("SELECT s.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE l.id=?",
+                                (library_id,)).fetchone()
 
 
 def files(*names, state="landed", gen="1"):
@@ -179,7 +192,7 @@ def test_people_confirm_a_delivery(app, worker, client, tubes):
          "library_type": "ad-wes-tumor"},
         {"library_id": ids[1], "files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"], "lims_number": tubes["CPU"],
          "library_type": "ar-rna-tumor"}])
-    assert bad.status_code == 400 and "does not expect" in bad.get_json()["problems"][0]
+    assert bad.status_code == 400 and "sequences RNA" in bad.get_json()["problems"][0]
     r = confirm(client, tubes, ids)
     assert r.status_code == 200, r.get_json()
     d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
@@ -188,10 +201,15 @@ def test_people_confirm_a_delivery(app, worker, client, tubes):
     wes, rna = libs["ad-wes-tumor"], libs["ar-rna-tumor"]
     assert wes["state"] == rna["state"] == "confirmed" and wes["confirmed_by"] == "bob"
     assert wes["output_id"] == "SQ00012" and rna["output_id"] == "SQ00001"     # kept from the file name; issued by the LIMS
-    assert wes["tag"] == "T-WES-ILM" and wes["lims_number"] == tubes["DNA"] and wes["participant"] == "P101"
+    assert wes["tag"] == "T-WES-ILM" and wes["submitted_tube"] == tubes["DNA"] and wes["participant"] == "P101"
+    # no submission was recorded: the facility made these libraries, so the LIMS records each as a LIB from the extract
+    lib = lib_sample(app, wes["library_id"])
+    assert lib["material_code"] == "LIB" and lib["parent_id"] == sid("PF", "TUM", "DNA", 1) and wes["made_by"] == "facility"
+    assert wes["lims_number"] == f"{lib['serial']:06d}" and wes["facility"] == "VND-A"
     names = {f["incoming_path"]: f["canonical_name"] for f in d["files"]}
-    assert names[f"batch-1/{READS[0]}"] == sid("PF", "TUM", "DNA", 1) + "_T-WES-ILM_SQ00012_S1_L001_R1_001.fastq.gz"
-    assert names[f"batch-1/{READS[2]}"] == sid("PF", "TUM", "RNA", 1) + "_T-RNASEQ-ILM_SQ00001_rna_R1.fastq.gz"
+    assert names[f"batch-1/{READS[0]}"] == lib["sample_id"] + "_T-WES-ILM_SQ00012_S1_L001_R1_001.fastq.gz"
+    rna_lib = lib_sample(app, rna["library_id"])["sample_id"]
+    assert names[f"batch-1/{READS[2]}"] == rna_lib + "_T-RNASEQ-ILM_SQ00001_rna_R1.fastq.gz"
     assert names["batch-1/report.pdf"] is None
     with app.app_context():
         n = get_db().execute("SELECT count(*) FROM data_file WHERE library_id IS NOT NULL AND deleted_at IS NULL").fetchone()[0]
@@ -214,7 +232,7 @@ def test_material_disagreement_needs_a_reason_and_is_a_bypass(app, worker, clien
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["tasks"]          # two RNA libraries for P101: a duplicate-type task
     d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
-    odd = next(lib for lib in d["libraries"] if lib["lims_number"] == tubes["HMD"])
+    odd = next(lib for lib in d["libraries"] if lib["submitted_tube"] == tubes["HMD"])
     assert odd["association_disagreement"] and odd["bypasses"][0]["gate"] == "association_check"
     assert odd["bypasses"][0]["user"] == "bob"
     assert {f["incoming_path"]: f["ignored"] for f in d["files"]}[f"batch-1/{READS[3]}"] is True
@@ -246,8 +264,10 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
         assert worker.patch(f"/api/libraries/{lid}", json={"state": "qc_running", "run_id": "r-000001"}, headers=TOKEN).status_code == 200
     # eligible only when the recorded results allow it
     assert worker.patch(f"/api/libraries/{wes}", json={"state": "eligible"}, headers=TOKEN).status_code == 409
-    post_qc(worker, tubes["DNA"], wes, "pass", "PASS")
-    post_qc(worker, tubes["RNA"], rna, "fail", "PASS")
+    num = {lib["library_id"]: lib["lims_number"] for lib in
+           worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["libraries"]}
+    post_qc(worker, num[wes], wes, "pass", "PASS")          # QC is recorded on the library's LIB record
+    post_qc(worker, num[rna], rna, "fail", "PASS")
     r = worker.patch(f"/api/libraries/{wes}", json={"state": "eligible", "reason_code": "qc_pass"}, headers=TOKEN)
     assert r.status_code == 200 and r.get_json()["qc"] == {"status": "pass", "run_id": "r-000001", "recorded_at": r.get_json()["qc"]["recorded_at"]}
     assert r.get_json()["identity"]["status"] == "PASS"
@@ -393,3 +413,85 @@ def test_existing_databases_gain_the_new_columns(app):
         assert not _has_column(db, "account", "slack_user_id")
         init_db(db)
         assert _has_column(db, "account", "slack_user_id")
+
+
+def test_sequencing_submission_then_delivery(app, worker, client, tubes):
+    """Decisions W2, W3, W5: libraries are recorded when tubes go to sequencing, each a LIB record with an output ID;
+    the worker matches the delivery to them and a person confirms."""
+    login(client, "bob")
+    body = {"facility": "HTSF", "submission": "HTSF-26-0600", "libraries": [
+        {"lims_number": tubes["DNA"], "library_type": "ad-wes-tumor"},           # the facility makes it
+        {"lims_number": tubes["LIB"], "library_type": "ad-wgs-tumor"},           # made in-house
+        {"lims_number": tubes["N-DNA"], "library_type": "nd-wes-normal"},
+        {"lims_number": tubes["DNA"], "library_type": "nd-wgs-normal"}]}         # normal type on a tumor tube
+    assert worker.post("/submissions", json=body, headers=TOKEN).status_code == 302      # never with the token
+    r = client.post("/submissions", json=body)
+    assert r.status_code == 400 and any("tumor specimen" in p for p in r.get_json()["problems"])
+    body["libraries"][3]["reason"] = "matched normal unavailable; tumor DNA stands in"
+    bad = dict(body, libraries=body["libraries"] + [{"lims_number": tubes["LIB"], "library_type": "ad-wes-tumor"}])
+    assert "already holds a library" in " ".join(client.post("/submissions", json=bad).get_json()["problems"])
+    r = client.post("/submissions", json=body)
+    assert r.status_code == 200, r.get_json()
+    libs = r.get_json()["libraries"]
+    assert [lib["output_id"] for lib in libs] == ["SQ00001", "SQ00002", "SQ00003", "SQ00004"]
+    assert all(lib["state"] == "submitted" and lib["delivery_id"] is None for lib in libs)
+    wes, wgs, nwes, odd = libs
+    assert wes["made_by"] == "facility" and wes["submitted_tube"] == tubes["DNA"] and wes["lims_number"] != tubes["DNA"]
+    assert wgs["made_by"] == "igi" and wgs["lims_number"] == wgs["submitted_tube"] == tubes["LIB"]
+    assert odd["association_disagreement"] and odd["bypasses"][0]["gate"] == "association_check"
+    assert lib_sample(app, wes["library_id"])["status"] == "Shipped"
+    with app.app_context():
+        sent = get_db().execute("SELECT count(*) FROM custody_event WHERE purpose='SEQ' AND to_party='HTSF'").fetchone()[0]
+    assert sent == 3                                     # one hand-off per tube
+    p = worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()
+    assert [lib["state"] for lib in p["libraries"]] == ["submitted"] * 4 and p["pending_proposals"] == 0
+    assert len(worker.get("/api/libraries?state=submitted", headers=TOKEN).get_json()["libraries"]) == 4
+
+    # the delivery: files named by output ID for two libraries, by the tube's LIMS number for the third
+    worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN)
+    names = ["SQ00001_R1.fastq.gz", "SQ00001_R2.fastq.gz", "SQ00002.bam.fastq.gz", f"{tubes['N-DNA']}_R1.fastq.gz"]
+    worker.put("/api/deliveries/d-0001/files", json=files(*names, state="promoted"), headers=TOKEN)
+    worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN)
+    props = [{"library_id": wes["library_id"], "files": [f"batch-1/{names[0]}", f"batch-1/{names[1]}"],
+              "lims_number": None, "library_type": None, "output_id": "SQ00001", "evidence": "output_id"},
+             {"library_id": wgs["library_id"], "files": [f"batch-1/{names[2]}"], "lims_number": tubes["LIB"],
+              "library_type": "ad-wgs-tumor", "output_id": "SQ00002", "evidence": "output_id"},
+             {"library_id": nwes["library_id"], "files": [f"batch-1/{names[3]}"], "lims_number": tubes["N-DNA"],
+              "library_type": "nd-wes-normal", "evidence": "lims_number"}]
+    wrong = [dict(props[0], library_type="ad-wgs-tumor")]
+    assert "was submitted as ad-wes-tumor" in " ".join(
+        worker.put("/api/deliveries/d-0001/proposals", json={"proposals": wrong}, headers=TOKEN).get_json()["problems"])
+    r = worker.put("/api/deliveries/d-0001/proposals", json={"proposals": props}, headers=TOKEN)
+    assert r.status_code == 200 and {lib["state"] for lib in r.get_json()["libraries"]} == {"proposed"}
+    assert worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["pending_proposals"] == 3
+    # replacing proposals returns a submitted library to waiting, it is not deleted
+    worker.put("/api/deliveries/d-0001/proposals", json={"proposals": props[:2]}, headers=TOKEN)
+    states = {lib["library_id"]: lib["state"] for lib in worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["libraries"]}
+    assert states[nwes["library_id"]] == "submitted"
+    worker.put("/api/deliveries/d-0001/proposals", json={"proposals": props}, headers=TOKEN)
+    # a person confirms: submitted libraries keep their LIB, type and output ID
+    r = client.post("/deliveries/d-0001/confirm", json={"libraries": [
+        {"library_id": x["library_id"], "files": x["files"]} for x in props]})
+    assert r.status_code == 200, r.get_json()
+    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    got = {lib["library_id"]: lib for lib in d["libraries"]}
+    assert got[wes["library_id"]]["state"] == "confirmed" and got[wes["library_id"]]["output_id"] == "SQ00001"
+    assert got[odd["library_id"]]["state"] == "submitted" if odd["library_id"] in got else True
+    canon = {f["incoming_path"]: f["canonical_name"] for f in d["files"]}
+    assert canon[f"batch-1/{names[0]}"] == lib_sample(app, wes["library_id"])["sample_id"] + "_T-WES-ILM_SQ00001_R1.fastq.gz"
+    assert canon[f"batch-1/{names[2]}"] == sid("PF", "TUM", "LIB", 1) + "_T-WGS-ILM_SQ00002.bam.fastq.gz"
+    p = worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()
+    assert sorted(lib["state"] for lib in p["libraries"]) == ["confirmed", "confirmed", "confirmed", "submitted"]
+    # a submission that never yields data can be withdrawn; its output ID is never issued again
+    assert client.post(f"/libraries/{odd['library_id']}/withdraw", json={"reason": "library failed at HTSF"}).status_code == 200
+    r = client.post("/submissions", json={"facility": "HTSF", "libraries": [{"lims_number": tubes["N-DNA"],
+                                                                             "library_type": "nd-wgs-normal"}]})
+    assert r.get_json()["libraries"][0]["output_id"] == "SQ00005"
+
+
+def test_aml_blood_is_tumor(app):
+    from lims.automation import specimen_role
+    with app.app_context():
+        assert specimen_role(None, {"specimen_code": "PB", "cohort_code": "AM"}) == "T"
+        assert specimen_role(None, {"specimen_code": "PB", "cohort_code": "MP"}) == "N"
+        assert specimen_role(None, {"specimen_code": "TU", "cohort_code": "MP"}) == "T"

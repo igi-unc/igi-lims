@@ -464,6 +464,35 @@ def seed_synthetic_participants(conn, username, sequenced=True):
     return out
 
 
+# Which extract each synthetic library was made from: (fraction, material) of the P105/P106 extract keys.
+_SYN_EXTRACT = {"tum_dna": ("TUM", "DNA"), "tum_hmd": ("TUM", "HMD"), "tum_rna": ("TUM", "RNA"), "tum_scs": ("TUM", "SCS"),
+                "nrm_dna": ("PBM", "DNA"), "nrm_hmd": ("PBM", "HMD")}
+
+
+def seed_synthetic_submissions(conn, username):
+    """Record the HTSF submission of every synthetic library (P105/P106) as made by the facility: one LIB record and
+    one output ID each, state submitted, waiting for the vendor's delivery. Participants that already have libraries
+    are skipped. Returns {participant_id: libraries submitted}."""
+    from . import automation
+    _as(conn, username)
+    out = {}
+    for pid, _unc, _ds, _day in SYN_PARTICIPANTS:
+        if conn.execute("SELECT 1 FROM participant WHERE participant_id=?", (pid,)).fetchone() is None:
+            continue
+        if conn.execute("SELECT 1 FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=?",
+                        (pid,)).fetchone():
+            continue
+        libs = []
+        for key, run_name, _files, _assay, _platform in SYN_LIBRARIES:
+            frac, mat = _SYN_EXTRACT[key]
+            r = conn.execute("SELECT serial FROM sample WHERE participant_id=? AND fraction_code=? AND material_code=? "
+                             "AND deleted_at IS NULL ORDER BY serial LIMIT 1", (pid, frac, mat)).fetchone()
+            libs.append({"lims_number": f"{r['serial']:06d}", "library_type": run_name})
+        # the hand-off itself is already a custody event in the seeded history
+        out[pid] = len(automation.submit_libraries(conn, username, "HTSF", libs, submission="HTSF-26-0501", custody=False))
+    return out
+
+
 # Fictional reagent boxes for trying "Scan kit / reagent" on the demo. GTINs use GS1's restricted-circulation prefix
 # 02 (never a real product). (gtin, field, code it is known as or None = not learned yet, lot, expiry YYMMDD, label)
 DEMO_REAGENTS = [
@@ -621,6 +650,8 @@ def reset_demo(conn, password, stage="sequenced"):
     info = seed_demo(conn, "demo", second="reviewer", sequenced=sequenced)
     info["extra"] = seed_extra_participants(conn, "demo", sequenced)
     info["extra"].update(seed_synthetic_participants(conn, "demo", sequenced))
+    if not sequenced:
+        info["submitted_libraries"] = seed_synthetic_submissions(conn, "demo")
     info["qc_results"] = seed_demo_seq_qc(conn) if sequenced else 0
     seed_demo_reagents(conn, "demo")
     conn.commit()

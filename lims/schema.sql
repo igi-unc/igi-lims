@@ -379,20 +379,28 @@ CREATE TABLE IF NOT EXISTS delivery_file (
 );
 CREATE INDEX IF NOT EXISTS idx_delivery_file_library ON delivery_file(library_id);
 
--- Created as a proposal by the worker, confirmed by a person.
+-- A sequenced library (decisions W3, W5). Every library is a LIB record (sample_id): a tube made in-house, or a
+-- record of one the facility made, derived from the tube handed over. Created when a person records a sequencing
+-- submission (state submitted, output ID issued then), or proposed by the worker for data with no submission.
 CREATE TABLE IF NOT EXISTS library (
     id                       INTEGER PRIMARY KEY AUTOINCREMENT,
-    delivery_id              INTEGER NOT NULL REFERENCES delivery(id),
-    sample_id                TEXT REFERENCES sample(sample_id),    -- the tube; null while a proposal has none
+    delivery_id              INTEGER REFERENCES delivery(id),      -- the delivery its data came in; null while submitted
+    sample_id                TEXT REFERENCES sample(sample_id),    -- the LIB record; for a new proposal, the tube found
     library_type             TEXT,                                 -- code_list category library_type
-    output_id                TEXT,                                 -- SQ00012 (nomenclature v2.3), issued on confirmation if absent
-    evidence                 TEXT NOT NULL DEFAULT 'none',         -- how the worker found the tube
+    output_id                TEXT,                                 -- SQ00012 (nomenclature v2.3), issued by the LIMS
+    evidence                 TEXT NOT NULL DEFAULT 'none',         -- how the worker matched the files
     state                    TEXT NOT NULL DEFAULT 'proposed'
-                             CHECK (state IN ('proposed','confirmed','qc_running','eligible','blocked','withdrawn')),
+                             CHECK (state IN ('submitted','proposed','confirmed','qc_running','eligible','blocked','withdrawn')),
     state_changed_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    made_by                  TEXT CHECK (made_by IN ('igi','facility')),
+    facility                 TEXT,                                 -- who sequences it, e.g. HTSF
+    submission_code          TEXT,                                 -- e.g. HTSF-26-0501
+    facility_library_name    TEXT,                                 -- the facility's own name for a library it made
+    submitted_by             TEXT,
+    submitted_at             TEXT,
     confirmed_by             TEXT,
     confirmed_at             TEXT,
-    association_disagreement INTEGER NOT NULL DEFAULT 0,           -- tube material not accepted for the type; reason in bypass
+    association_disagreement INTEGER NOT NULL DEFAULT 0,           -- material or tumor/normal disagreed; reason in bypass
     withdrawn_reason         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_library_sample ON library(sample_id);

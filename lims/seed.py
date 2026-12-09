@@ -43,6 +43,8 @@ CODES = {
         ("CFD", "Cell-free DNA (from plasma)"),
         ("PEP", "Peptide eluate for immunopeptidomics"),
         ("SNF", "Snap-frozen cell pellet (a pellet from culture has a CUL parent)"),
+        ("CDN", "cDNA, e.g. amplified 10x cDNA"),
+        ("LIB", "Sequencing library: a tube made in-house, or a record of one the facility made (held there)"),
         ("OCT", "OCT-embedded tissue"),
         ("FFP", "FFPE block or section"),
     ],
@@ -161,15 +163,17 @@ _add("fraction_transition", "TTC", ["CD8", "CD4"])
 _add("fraction_transition", "NAP", ["TUM", "IMM", "TTC", "CD8", "CD4"])
 
 # Material processing steps (same -> same listed where re-aliquoting makes sense).
-_add("material_transition", "CPU", ["CPU", "SCS", "SNF", "CUL", "DNA", "RNA", "HMD", "HMR"])
+_add("material_transition", "CPU", ["CPU", "SCS", "SNF", "CUL", "DNA", "RNA", "HMD", "HMR", "CDN", "LIB"])
 _add("material_transition", "FRZ", ["FRZ", "CFD", "DNA", "RNA"])
-_add("material_transition", "SCS", ["SCS", "SNF"])
+_add("material_transition", "SCS", ["SCS", "SNF", "CDN", "LIB"])
 _add("material_transition", "CUL", ["CUL", "SNF", "SCS", "CPU"])
 _add("material_transition", "SNF", ["DNA", "RNA", "HMD", "HMR", "PEP"])
-_add("material_transition", "DNA", ["DNA"])
-_add("material_transition", "HMD", ["HMD"])
-_add("material_transition", "RNA", ["RNA"])
-_add("material_transition", "HMR", ["HMR"])
+_add("material_transition", "DNA", ["DNA", "LIB"])
+_add("material_transition", "HMD", ["HMD", "LIB"])
+_add("material_transition", "RNA", ["RNA", "CDN", "LIB"])
+_add("material_transition", "HMR", ["HMR", "CDN", "LIB"])
+_add("material_transition", "CDN", ["CDN", "LIB"])        # libraries (decision W5): every library is a LIB record
+_add("material_transition", "LIB", ["LIB"])
 _add("material_transition", "CFD", ["CFD"])
 _add("material_transition", "PEP", ["PEP"])
 _add("material_transition", "OCT", ["OCT", "DNA", "RNA", "HMD", "HMR"])

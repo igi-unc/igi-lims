@@ -207,6 +207,7 @@ ROLES = ("admin", "user", "viewer", "printer")
 
 def _migrate(conn):
     """Small in-place migrations for databases created by earlier versions."""
+    _rebuild_first_library_table(conn)
     if _table_exists(conn, "sample") and not _has_column(conn, "sample", "serial"):
         conn.execute("ALTER TABLE sample ADD COLUMN serial INTEGER")
     if _table_exists(conn, "seq_qc") and not _has_column(conn, "seq_qc", "library_name"):
@@ -266,6 +267,19 @@ def _add_columns(conn):
     for table, column, kind in ADDED_COLUMNS:
         if not _has_column(conn, table, column):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+
+
+def _rebuild_first_library_table(conn):
+    """The first automation release (WP2 2/3) had a library table without submissions. It never held data in any
+    deployment, so while it and the run inputs are empty, drop them and let schema.sql create the new ones."""
+    if not _table_exists(conn, "library") or _has_column(conn, "library", "made_by"):
+        return
+    used = conn.execute("SELECT (SELECT count(*) FROM library) + (SELECT count(*) FROM workflow_run_input)").fetchone()[0]
+    if used:
+        raise RuntimeError("The library table predates sequencing submissions and holds rows; migrate it by hand")
+    cascade = " CASCADE" if is_postgres(conn) else ""
+    conn.execute("DROP TABLE IF EXISTS workflow_run_input" + cascade)
+    conn.execute("DROP TABLE library" + cascade)
 
 
 def _lock_down_postgres(conn):
@@ -409,9 +423,34 @@ def seed_demo_command(username, stage):
         conn.commit()
         for pid, n in syn.items():
             click.echo(f"Synthetic participant {pid}: {n} tubes" + (", with data files" if sequenced else ", submitted for sequencing"))
+        if not sequenced:
+            from .demo import seed_synthetic_submissions
+            for pid, n in seed_synthetic_submissions(conn, username).items():
+                click.echo(f"Synthetic participant {pid}: {n} libraries submitted to HTSF, waiting for data")
+            conn.commit()
     except ValueError as e:
         conn.rollback()
         raise click.ClickException(f"Synthetic participants not added: {e}")
+
+
+@click.command("demo-submit")
+@click.option("--user", "username", default=None, help="Account the submissions are attributed to (default: first active user)")
+def demo_submit_command(username):
+    """Record the HTSF submission of the synthetic P105/P106 libraries (submitted stage), for a database seeded before
+    submissions existed. Participants that already have libraries are left alone."""
+    from .demo import seed_synthetic_submissions
+    conn = get_db()
+    if username is None:
+        row = conn.execute("SELECT username FROM account WHERE active=1 AND role IN ('admin','user') ORDER BY username").fetchone()
+        if row is None:
+            raise click.ClickException("Create a user first (flask create-user)")
+        username = row["username"]
+    done = seed_synthetic_submissions(conn, username)
+    conn.commit()
+    for pid, n in done.items():
+        click.echo(f"{pid}: {n} libraries submitted")
+    if not done:
+        click.echo("Nothing to do")
 
 
 @click.command("demo-reset")
@@ -441,7 +480,7 @@ def set_password_command(username, password):
 
 # Columns added to existing tables by later versions: their absence makes the first request run init_db,
 # whose _migrate adds them (tables are covered by ALL_TABLES).
-REQUIRED_COLUMNS = [("account", "slack_user_id"), ("data_file", "library_id"), ("sample", "serial"), ("print_job", "reprint_reason"), ("data_file", "registry_id"), ("seq_qc", "library_name")]
+REQUIRED_COLUMNS = [("library", "made_by"), ("account", "slack_user_id"), ("data_file", "library_id"), ("sample", "serial"), ("print_job", "reprint_reason"), ("data_file", "registry_id"), ("seq_qc", "library_name")]
 
 
 def _table_exists(conn, table):
@@ -501,3 +540,4 @@ def init_app(app):
     app.cli.add_command(set_password_command)
     app.cli.add_command(seed_demo_command)
     app.cli.add_command(demo_reset_command)
+    app.cli.add_command(demo_submit_command)
