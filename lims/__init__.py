@@ -10,6 +10,13 @@ def create_app(test_config=None):
     if test_config:
         app.config.update(test_config)
 
+    if app.config.get("ON_CLOUD_RUN") and app.config.get("SECRET_KEY") in (None, "", "change-me-before-deploying"):
+        raise RuntimeError("LIMS_SECRET_KEY must be set on Cloud Run")
+
+    if app.config.get("BEHIND_PROXY"):
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
     db.init_app(app)
     app.register_blueprint(auth.bp)
 

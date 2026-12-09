@@ -302,6 +302,9 @@ def _number_unnumbered_samples(conn):
 
 def init_db(conn=None):
     conn = conn or get_db()
+    if is_postgres(conn):
+        # Several Cloud Run instances may start at once; migrate one at a time (released at commit).
+        conn.execute("SELECT pg_advisory_xact_lock(724501)")
     _migrate(conn)
     with current_app.open_resource("schema.sql") as f:
         conn.executescript(f.read().decode("utf8"))
