@@ -391,7 +391,7 @@ def seed_extra_participants(conn, username, sequenced=True):
 # Synthetic patients whose reads are real files on the cluster (RAFT/LENS test inputs). The tubes, dates and
 # lab details are invented; the file paths are the full-release files listed in each dataset's LENS manifest.
 SYN_ROOT = "/datastore/nextgenout5/share/labs/Vincent_Lab/members/spvensko/raft/inputs"
-SYN_RELEASE = "20261102"     # dated release folder of the synthetic inputs (full/<release>/), as used by the LENS v2 truth sets
+SYN_RELEASE = "20261130"     # dated release folder of the synthetic inputs (full/<release>/); the IGI sandbox delivers this one
 SYN_PARTICIPANTS = [("P105", "901", "IGI-SYN-SEQ-01", "2026-10-20"), ("P106", "902", "IGI-SYN-SEQ-02", "2026-10-21")]
 # (extract, manifest run name, file names with {ds} and {rel}, assay, platform)
 SYN_LIBRARIES = [
