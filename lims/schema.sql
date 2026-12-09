@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS account (   -- "user" is reserved in PostgreSQL
     password_hash   TEXT NOT NULL,
     role            TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin','user','viewer','printer')),   -- printer: print station only
     active          INTEGER NOT NULL DEFAULT 1,
-    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    slack_user_id   TEXT                      -- for @-mentions in #igi-notifications (U... or W...)
 );
 
 CREATE TABLE IF NOT EXISTS participant (
@@ -165,6 +166,7 @@ CREATE TABLE IF NOT EXISTS data_file (
     notes            TEXT,
     registry_id      TEXT,                         -- dataset ID in the data-librarian registry (Slack bot), if any
     registry_instance TEXT,                        -- which librarian instance, e.g. igi
+    library_id       INTEGER,                      -- the confirmed library (automation) this file belongs to
     recorded_by      TEXT NOT NULL,
     recorded_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     deleted_at       TEXT
@@ -325,3 +327,183 @@ CREATE TABLE IF NOT EXISTS reagent_barcode (
     created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_reagent_key ON reagent_barcode(product_key, field_key);
+
+-- ---------------------------------------------------------------- automation (igi-automaton, build spec "Data model and states")
+-- Written by the worker through the token API (lims/views/automation_api.py) and by people through the session-only
+-- actions (lims/views/automation.py). Every state change is also an audit_log row. Opaque ids are formatted from the
+-- integer keys: d-0042 delivery, r-000184 run, t-000017 task, b-000007 bypass, n-000031 notification.
+
+CREATE TABLE IF NOT EXISTS vendor (
+    code             TEXT PRIMARY KEY,               -- e.g. VND-A; the worker maps incoming folders to codes
+    name             TEXT NOT NULL,
+    incoming_folder  TEXT,
+    active           INTEGER NOT NULL DEFAULT 1,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+
+-- One row per top-level folder a vendor uploads.
+CREATE TABLE IF NOT EXISTS delivery (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    vendor_code      TEXT NOT NULL REFERENCES vendor(code),
+    folder           TEXT NOT NULL,
+    state            TEXT NOT NULL DEFAULT 'receiving'
+                     CHECK (state IN ('receiving','incomplete','awaiting_association','associated')),
+    unverified       INTEGER NOT NULL DEFAULT 0,      -- closed by a person without full verification
+    first_seen       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    last_upload_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    completed_at     TEXT,                            -- every listed file promoted (awaiting_association)
+    closed_by        TEXT,                            -- who closed it unverified
+    confirmed_by     TEXT,
+    confirmed_at     TEXT,
+    UNIQUE (vendor_code, folder)
+);
+
+-- One row per uploaded object, reads or not, keyed by its path under the vendor folder.
+CREATE TABLE IF NOT EXISTS delivery_file (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id      INTEGER NOT NULL REFERENCES delivery(id),
+    incoming_path    TEXT NOT NULL,                   -- relative to the vendor folder; starts with the delivery folder
+    generation       TEXT NOT NULL,                   -- Cloud Storage object generation (decimal string)
+    size             BIGINT NOT NULL,
+    computed_md5     TEXT,
+    vendor_md5       TEXT,
+    state            TEXT NOT NULL CHECK (state IN ('landed','verified','mismatch','unlisted','promoted')),
+    data_uri         TEXT,                            -- set when promoted; the object name never changes after that
+    is_reads         INTEGER NOT NULL DEFAULT 1,
+    manifest_path    TEXT,
+    library_id       INTEGER,                         -- proposed or confirmed library (set by the LIMS, not the worker)
+    ignored          INTEGER NOT NULL DEFAULT 0,      -- a person marked it as not belonging to any library
+    canonical_name   TEXT,                            -- nomenclature v2.3 name, set on confirmation (decision W1)
+    updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    UNIQUE (delivery_id, incoming_path)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_file_library ON delivery_file(library_id);
+
+-- Created as a proposal by the worker, confirmed by a person.
+CREATE TABLE IF NOT EXISTS library (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id              INTEGER NOT NULL REFERENCES delivery(id),
+    sample_id                TEXT REFERENCES sample(sample_id),    -- the tube; null while a proposal has none
+    library_type             TEXT,                                 -- code_list category library_type
+    output_id                TEXT,                                 -- SQ00012 (nomenclature v2.3), issued on confirmation if absent
+    evidence                 TEXT NOT NULL DEFAULT 'none',         -- how the worker found the tube
+    state                    TEXT NOT NULL DEFAULT 'proposed'
+                             CHECK (state IN ('proposed','confirmed','qc_running','eligible','blocked','withdrawn')),
+    state_changed_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    confirmed_by             TEXT,
+    confirmed_at             TEXT,
+    association_disagreement INTEGER NOT NULL DEFAULT 0,           -- tube material not accepted for the type; reason in bypass
+    withdrawn_reason         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_library_sample ON library(sample_id);
+CREATE INDEX IF NOT EXISTS idx_library_delivery ON library(delivery_id);
+CREATE INDEX IF NOT EXISTS idx_library_state ON library(state);
+-- An output ID is never reused (nomenclature v2.3), withdrawn libraries included; proposals only carry a candidate.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_library_output ON library(output_id) WHERE output_id IS NOT NULL AND state <> 'proposed';
+
+-- When each participant's set of eligible libraries last changed (launch condition 3: quiet minutes).
+CREATE TABLE IF NOT EXISTS participant_automation (
+    participant_id           TEXT PRIMARY KEY REFERENCES participant(participant_id),
+    eligible_set_changed_at  TEXT
+);
+
+-- One row per launch. Inputs never change; a retry is a new row with the same key and the next attempt.
+CREATE TABLE IF NOT EXISTS workflow_run (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow          TEXT NOT NULL,
+    version           TEXT NOT NULL,
+    runner            TEXT NOT NULL,
+    participant_id    TEXT NOT NULL REFERENCES participant(participant_id),
+    attempt           INTEGER NOT NULL DEFAULT 1,
+    idempotency_key   TEXT NOT NULL,
+    trigger           TEXT NOT NULL CHECK (trigger IN ('auto','manual','retry')),
+    state             TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','running','succeeded','failed','cancelled')),
+    batch_job_id      TEXT,
+    workflows_uri     TEXT,
+    results_uri       TEXT,
+    supersedes        INTEGER REFERENCES workflow_run(id),
+    params_json       TEXT NOT NULL DEFAULT '{}',
+    bypass_ids_json   TEXT NOT NULL DEFAULT '[]',
+    cancel_requested  INTEGER NOT NULL DEFAULT 0,
+    flagged           INTEGER NOT NULL DEFAULT 0,      -- an input library was later withdrawn or blocked
+    detail_code       TEXT,
+    created_by        TEXT NOT NULL,
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    started           TEXT,
+    ended             TEXT,
+    UNIQUE (idempotency_key, attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_run_participant ON workflow_run(participant_id, workflow);
+CREATE INDEX IF NOT EXISTS idx_run_state ON workflow_run(state);
+
+CREATE TABLE IF NOT EXISTS workflow_run_input (
+    run_id      INTEGER NOT NULL REFERENCES workflow_run(id),
+    library_id  INTEGER NOT NULL REFERENCES library(id),
+    PRIMARY KEY (run_id, library_id)
+);
+CREATE INDEX IF NOT EXISTS idx_run_input_library ON workflow_run_input(library_id);
+
+-- Something a person must do. At most one open task per dedupe key.
+CREATE TABLE IF NOT EXISTS task (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind                TEXT NOT NULL,
+    subject_type        TEXT NOT NULL,
+    subject_id          TEXT NOT NULL,
+    subject_workflow    TEXT,
+    dedupe_key          TEXT NOT NULL,
+    state               TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','closed')),
+    assignee_roles      TEXT NOT NULL,              -- JSON list: admins, confirmers, subscribers_deliveries, subscribers_runs
+    created             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    created_by          TEXT NOT NULL,
+    closed              TEXT,
+    closed_by           TEXT,
+    reminders_sent      INTEGER NOT NULL DEFAULT 0,
+    last_reminded_at    TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_open_key ON task(dedupe_key) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_task_state ON task(state);
+
+-- One row each time a person bypasses a gate. Never edited or deleted.
+CREATE TABLE IF NOT EXISTS bypass (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    gate              TEXT NOT NULL CHECK (gate IN ('delivery_verification','association_check','qc_status','same_person','launch_conditions')),
+    subject_type      TEXT NOT NULL,
+    subject_id        TEXT NOT NULL,
+    subject_workflow  TEXT,
+    username          TEXT NOT NULL,
+    reason            TEXT NOT NULL,
+    bypass_time       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_bypass_subject ON bypass(subject_type, subject_id);
+
+-- Slack notices, claimed by dedupe key before the worker posts them (the worker keeps no state).
+CREATE TABLE IF NOT EXISTS notification (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    template      TEXT NOT NULL,
+    dedupe_key    TEXT NOT NULL UNIQUE,
+    fields_json   TEXT NOT NULL,
+    state         TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed','sent','failed')),
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    thread_key    TEXT NOT NULL,
+    slack_ts      TEXT,
+    link          TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_notification_thread ON notification(thread_key, state);
+
+-- Who is mentioned for subscribers_deliveries / subscribers_runs.
+CREATE TABLE IF NOT EXISTS notification_subscription (
+    username  TEXT NOT NULL REFERENCES account(username),
+    topic     TEXT NOT NULL CHECK (topic IN ('deliveries','runs')),
+    PRIMARY KEY (username, topic)
+);
+
+-- Admin switches: one row (id = 1).
+CREATE TABLE IF NOT EXISTS automation_state (
+    id                   INTEGER PRIMARY KEY CHECK (id = 1),
+    paused               INTEGER NOT NULL DEFAULT 0,
+    max_concurrent_runs  INTEGER,                    -- null keeps the configured limit
+    updated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    updated_by           TEXT
+);
