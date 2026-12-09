@@ -359,7 +359,9 @@ def create_user_command(username, name, initials, role, password):
 
 @click.command("seed-demo")
 @click.option("--user", "username", default=None, help="Account the demo records are attributed to (default: first active user)")
-def seed_demo_command(username):
+@click.option("--stage", type=click.Choice(["sequenced", "submitted"]), default="sequenced", show_default=True,
+              help="submitted: stop when every extract has gone to sequencing (no data files or sequencing QC)")
+def seed_demo_command(username, stage):
     """Add the demonstration participants: P101 (the v2.1 worked example), three smaller ones in other cohorts, and the synthetic P105/P106."""
     from .demo import seed_demo, seed_extra_participants, seed_synthetic_participants, EXTRA_PARTICIPANTS
     conn = get_db()
@@ -369,7 +371,8 @@ def seed_demo_command(username):
             raise click.ClickException("Create a user first (flask create-user)")
         username = row["username"]
     try:
-        info = seed_demo(conn, username)
+        sequenced = stage == "sequenced"
+        info = seed_demo(conn, username, sequenced=sequenced)
         conn.commit()
         click.echo(f"Demo participant {info['participant']} ({info['unc_id']}): {info['tubes']} tubes in "
                    f"{len(info['collections'])} collections")
@@ -379,7 +382,7 @@ def seed_demo_command(username):
         conn.rollback()
         click.echo(f"Main demo participant skipped: {e}")
     try:
-        extra = seed_extra_participants(conn, username)
+        extra = seed_extra_participants(conn, username, sequenced)
         conn.commit()
         for pid, n in extra.items():
             click.echo(f"Demo participant {pid}: {n} tubes")
@@ -387,20 +390,22 @@ def seed_demo_command(username):
         conn.rollback()
         raise click.ClickException(f"Extra demo participants not added: {e}")
     try:
-        syn = seed_synthetic_participants(conn, username)
+        syn = seed_synthetic_participants(conn, username, sequenced)
         conn.commit()
         for pid, n in syn.items():
-            click.echo(f"Synthetic participant {pid}: {n} tubes, with data files")
+            click.echo(f"Synthetic participant {pid}: {n} tubes" + (", with data files" if sequenced else ", submitted for sequencing"))
     except ValueError as e:
         conn.rollback()
         raise click.ClickException(f"Synthetic participants not added: {e}")
 
 
 @click.command("demo-reset")
-def demo_reset_command():
+@click.option("--stage", type=click.Choice(["sequenced", "submitted"]), default="sequenced", show_default=True,
+              help="submitted: stop when every extract has gone to sequencing (no data files or sequencing QC)")
+def demo_reset_command(stage):
     """Wipe the database and rebuild the public demo (accounts demo / reviewer / viewer, operators MF and KEN, six participants)."""
     from .demo import reset_demo, DEMO_USERS
-    info = reset_demo(get_db(), current_app.config["DEMO_PASSWORD"])
+    info = reset_demo(get_db(), current_app.config["DEMO_PASSWORD"], stage)
     click.echo(f"Demo rebuilt on {describe()}: participant {info['participant']}, {info['tubes']} tubes")
     click.echo("Accounts (password = LIMS_DEMO_PASSWORD): " + ", ".join(f"{u} ({role})" for u, _, _, role in DEMO_USERS))
 

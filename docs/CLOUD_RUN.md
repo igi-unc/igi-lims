@@ -24,6 +24,17 @@ argument and is visible in the job's configuration: use a temporary one and chan
 flask --app app create-user <username> --name "<Name>" --initials <XX> --role admin --password <temporary>
 ```
 
+Demonstration data, attributed to an existing account (non-destructive; refuses to add a
+participant that already exists):
+
+```
+flask --app app seed-demo --stage submitted     # every extract handed to sequencing, no data files yet
+flask --app app seed-demo                       # also data files and sequencing QC
+```
+
+`flask demo-reset` instead wipes the database and rebuilds it with the shared demo accounts; do not
+use it on an instance whose accounts you want to keep.
+
 ## Tests against PostgreSQL
 
 `LIMS_TEST_DATABASE_URL=postgresql://... pytest` runs the whole suite on PostgreSQL. With the

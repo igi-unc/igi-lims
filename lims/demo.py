@@ -88,8 +88,9 @@ def _as(conn, username):
 class _Seeder:
     """Small helpers that create records through the service layer and count the tubes."""
 
-    def __init__(self, conn, username):
+    def __init__(self, conn, username, sequenced=True):
         self.conn, self.username, self.tubes = conn, username, []
+        self.sequenced = sequenced      # False: stop at the hand-off to sequencing (no data files)
 
     def participant(self, pid, unc, cohort, notes):
         conn = self.conn
@@ -139,6 +140,8 @@ class _Seeder:
             svc.update_sample(conn, sid, {"status": set_status})
 
     def data_file(self, sid, folder, assay, platform, suffix, run_id, md5, pipeline, version, notes=None):
+        if not self.sequenced:
+            return
         s = svc.get_sample(self.conn, sid)
         uri = f"{BUCKET}/{folder}/{svc.suggested_file_stem(s, assay, platform)}{suffix}"
         f = {"uri": uri, "assay_code": assay, "platform_code": platform, "run_id": run_id, "checksum_md5": md5,
@@ -153,7 +156,7 @@ class _Seeder:
 CPU_ATTRS = {"cryo_medium": "CS10", "freeze_method": "MRFROSTY", "storage_phase": "LN2 vapor", "qc_result": "pass"}
 
 
-def seed_demo(conn, username, second=None):
+def seed_demo(conn, username, second=None, sequenced=True):
     """Participant P101 / UNC316: the worked example of nomenclature v2.1, section 5. Returns a summary dict."""
     _as(conn, username)
     _lists(conn)
@@ -162,7 +165,7 @@ def seed_demo(conn, username, second=None):
         row = conn.execute("SELECT username FROM account WHERE active=1 AND role IN ('admin','user') AND username<>? "
                            "AND initials NOT IN ('MF','KEN') ORDER BY role, username", (username,)).fetchone()
         second = row["username"] if row else None
-    S = _Seeder(conn, username)
+    S = _Seeder(conn, username, sequenced)
     pid = S.participant("P101", "316", "MP", "Demonstration participant: the worked example from IGI Sample Nomenclature v2.1, "
                                              "section 5. Pleural fluid and matched blood received 29 Sep 2026.")
 
@@ -294,7 +297,7 @@ EXTRA_PARTICIPANTS = [
 ]
 
 
-def seed_extra_participants(conn, username):
+def seed_extra_participants(conn, username, sequenced=True):
     """Three shorter participants (AML, TNBC, NUT carcinoma). Returns {participant_id: tube_count}."""
     _as(conn, username)
     _lists(conn)
@@ -303,7 +306,7 @@ def seed_extra_participants(conn, username):
 
     # ---- AML: marrow + blood ---------------------------------------------------------------------
     pid, unc, cohort, note = EXTRA_PARTICIPANTS[0]
-    S = _Seeder(conn, username)
+    S = _Seeder(conn, username, sequenced)
     S.participant(pid, unc, cohort, note)
     bm = S.collection(pid, "BM", "2026-09-30", received_by="MF", time_collected="2026-09-30T10:55", time_received="2026-09-30T11:40",
                       container_type="HEP", appearance="bloody", quantity=8, unit="mL", notes="Diagnostic marrow aspirate, 8 mL in heparin.")
@@ -334,7 +337,7 @@ def seed_extra_participants(conn, username):
 
     # ---- TNBC: core biopsy as FFPE and OCT, blood ----------------------------------------------------
     pid, unc, cohort, note = EXTRA_PARTICIPANTS[1]
-    S = _Seeder(conn, username)
+    S = _Seeder(conn, username, sequenced)
     S.participant(pid, unc, cohort, note)
     tu = S.collection(pid, "TU", "2026-10-01", received_by="MF", time_collected="2026-10-01T09:20", time_received="2026-10-01T09:50",
                       container_type="PLAIN", transport_temp="ice", quantity=4, unit="NA",
@@ -363,7 +366,7 @@ def seed_extra_participants(conn, username):
 
     # ---- NUT carcinoma: lymph node -> pellets -> HMW RNA; blood received, not processed -------------
     pid, unc, cohort, note = EXTRA_PARTICIPANTS[2]
-    S = _Seeder(conn, username)
+    S = _Seeder(conn, username, sequenced)
     S.participant(pid, unc, cohort, note)
     ln = S.collection(pid, "LN", "2026-10-08", received_by="MF", time_collected="2026-10-08T12:45", time_received="2026-10-08T13:30",
                       container_type="PLAIN", transport_temp="ice", quantity=1200, unit="mg",
@@ -388,29 +391,30 @@ def seed_extra_participants(conn, username):
 # Synthetic patients whose reads are real files on the cluster (RAFT/LENS test inputs). The tubes, dates and
 # lab details are invented; the file paths are the full-release files listed in each dataset's LENS manifest.
 SYN_ROOT = "/datastore/nextgenout5/share/labs/Vincent_Lab/members/spvensko/raft/inputs"
+SYN_RELEASE = "20261102"     # dated release folder of the synthetic inputs (full/<release>/), as used by the LENS v2 truth sets
 SYN_PARTICIPANTS = [("P105", "901", "IGI-SYN-SEQ-01", "2026-10-20"), ("P106", "902", "IGI-SYN-SEQ-02", "2026-10-21")]
-# (extract, manifest run name, file names with {ds}, assay, platform)
+# (extract, manifest run name, file names with {ds} and {rel}, assay, platform)
 SYN_LIBRARIES = [
-    ("tum_dna", "ad-wes-tumor", ["fastqs/{ds}/full/{ds}_tumor_wes_R1.fastq.gz", "fastqs/{ds}/full/{ds}_tumor_wes_R2.fastq.gz"], "WES", "ILM"),
-    ("tum_dna", "ad-wgs-tumor", ["fastqs/{ds}/full/{ds}_tumor_wgs_R1.fastq.gz", "fastqs/{ds}/full/{ds}_tumor_wgs_R2.fastq.gz"], "WGS", "ILM"),
-    ("nrm_dna", "nd-wes-normal", ["fastqs/{ds}/full/{ds}_normal_wes_R1.fastq.gz", "fastqs/{ds}/full/{ds}_normal_wes_R2.fastq.gz"], "WES", "ILM"),
-    ("nrm_dna", "nd-wgs-normal", ["fastqs/{ds}/full/{ds}_normal_wgs_R1.fastq.gz", "fastqs/{ds}/full/{ds}_normal_wgs_R2.fastq.gz"], "WGS", "ILM"),
-    ("tum_hmd", "ad-ont-wgs-tumor", ["fastqs/{ds}/full/{ds}_tumor_ont_wgs.fastq.gz"], "WGS", "ONT"),
-    ("tum_hmd", "ad-hifi-wgs-tumor", ["bams/{ds}/full/{ds}_tumor_hifi.bam"], "WGS", "PAC"),
-    ("nrm_hmd", "nd-ont-wgs-normal", ["fastqs/{ds}/full/{ds}_normal_ont_wgs.fastq.gz"], "WGS", "ONT"),
-    ("nrm_hmd", "nd-hifi-wgs-normal", ["bams/{ds}/full/{ds}_normal_hifi.bam"], "WGS", "PAC"),
-    ("tum_rna", "ar-rna-tumor", ["fastqs/{ds}/full/{ds}_full_rna_R1.fastq.gz", "fastqs/{ds}/full/{ds}_full_rna_R2.fastq.gz"], "RSQ", "ILM"),
-    ("tum_rna", "ar-ont-bulk-rna", ["fastqs/{ds}/full/{ds}_full_ont_bulk_rna.fastq.gz"], "RSQ", "ONT"),
-    ("tum_rna", "ar-kinnex-bulk", ["bams/{ds}/full/{ds}_full_kinnex_bulk_segmented.bam"], "RSQ", "PAC"),
-    ("tum_scs", "ar-gex-tumor", ["fastqs/{ds}/full/{ds}-GEX_S1_L001_R1_001.fastq.gz", "fastqs/{ds}/full/{ds}-GEX_S1_L001_R2_001.fastq.gz"], "SCR", "10X"),
-    ("tum_scs", "ar-tcr-tumor", ["fastqs/{ds}/full/{ds}-TCR_S1_L001_R1_001.fastq.gz", "fastqs/{ds}/full/{ds}-TCR_S1_L001_R2_001.fastq.gz"], "VDJ", "10X"),
-    ("tum_scs", "ar-ont-sc-rna", ["fastqs/{ds}/full/{ds}_full_ont_sc_rna.fastq.gz"], "SCR", "ONT"),
-    ("tum_scs", "ar-kinnex-sc", ["bams/{ds}/full/{ds}_full_kinnex_sc_segmented.bam"], "SCR", "PAC"),
+    ("tum_dna", "ad-wes-tumor", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_tumor_wes_R1.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}_{rel}_tumor_wes_R2.fastq.gz"], "WES", "ILM"),
+    ("tum_dna", "ad-wgs-tumor", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_tumor_wgs_R1.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}_{rel}_tumor_wgs_R2.fastq.gz"], "WGS", "ILM"),
+    ("nrm_dna", "nd-wes-normal", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_normal_wes_R1.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}_{rel}_normal_wes_R2.fastq.gz"], "WES", "ILM"),
+    ("nrm_dna", "nd-wgs-normal", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_normal_wgs_R1.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}_{rel}_normal_wgs_R2.fastq.gz"], "WGS", "ILM"),
+    ("tum_hmd", "ad-ont-wgs-tumor", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_tumor_ont_wgs.fastq.gz"], "WGS", "ONT"),
+    ("tum_hmd", "ad-hifi-wgs-tumor", ["bams/{ds}/full/{rel}/{ds}_{rel}_tumor_hifi.bam"], "WGS", "PAC"),
+    ("nrm_hmd", "nd-ont-wgs-normal", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_normal_ont_wgs.fastq.gz"], "WGS", "ONT"),
+    ("nrm_hmd", "nd-hifi-wgs-normal", ["bams/{ds}/full/{rel}/{ds}_{rel}_normal_hifi.bam"], "WGS", "PAC"),
+    ("tum_rna", "ar-rna-tumor", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_full_rna_R1.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}_{rel}_full_rna_R2.fastq.gz"], "RSQ", "ILM"),
+    ("tum_rna", "ar-ont-bulk-rna", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_full_ont_bulk_rna.fastq.gz"], "RSQ", "ONT"),
+    ("tum_rna", "ar-kinnex-bulk", ["bams/{ds}/full/{rel}/{ds}_{rel}_full_kinnex_bulk_segmented.bam"], "RSQ", "PAC"),
+    ("tum_scs", "ar-gex-tumor", ["fastqs/{ds}/full/{rel}/{ds}-{rel}-GEX_S1_L001_R1_001.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}-{rel}-GEX_S1_L001_R2_001.fastq.gz"], "SCR", "10X"),
+    ("tum_scs", "ar-tcr-tumor", ["fastqs/{ds}/full/{rel}/{ds}-{rel}-TCR_S1_L001_R1_001.fastq.gz", "fastqs/{ds}/full/{rel}/{ds}-{rel}-TCR_S1_L001_R2_001.fastq.gz"], "VDJ", "10X"),
+    ("tum_scs", "ar-ont-sc-rna", ["fastqs/{ds}/full/{rel}/{ds}_{rel}_full_ont_sc_rna.fastq.gz"], "SCR", "ONT"),
+    ("tum_scs", "ar-kinnex-sc", ["bams/{ds}/full/{rel}/{ds}_{rel}_full_kinnex_sc_segmented.bam"], "SCR", "PAC"),
 ]
 _SYN_RUN = {"ILM": "NX-261027-0501", "10X": "NX-261027-0501", "ONT": "PAW90501-261028", "PAC": "r84501_261029"}
 
 
-def seed_synthetic_participants(conn, username):
+def seed_synthetic_participants(conn, username, sequenced=True):
     """P105 / P106: synthetic patients IGI-SYN-SEQ-01 and -02 (tumour + matched blood), with every library in
     their LENS manifests linked to the extract it was made from. Returns {participant_id: tube_count}."""
     _as(conn, username)
@@ -418,7 +422,7 @@ def seed_synthetic_participants(conn, username):
     _ensure_operators(conn)
     out = {}
     for pid, unc, ds, day in SYN_PARTICIPANTS:
-        S = _Seeder(conn, username)
+        S = _Seeder(conn, username, sequenced)
         S.participant(pid, unc, "SY", f"Synthetic patient {ds}: invented tube history; the reads are the simulated "
                                       f"RAFT/LENS test inputs on the cluster (inputs/fastqs/{ds}, inputs/bams/{ds}).")
         conn.execute("UPDATE participant SET external_participant_id=? WHERE participant_id=?", (ds, pid))
@@ -445,9 +449,9 @@ def seed_synthetic_participants(conn, username):
                                 qty=qty, unit=unit, fraction=frac, material=mat, loc=("FRZ-A", "R4", "B04", "NA"),
                                 notes="10x 5' single-cell suspension; GEX and TCR libraries, cDNA also read on ONT and Kinnex."
                                 if mat == "SCS" else "Extract for the synthetic library set.")
-        for key, run_name, files, assay, platform in SYN_LIBRARIES:
+        for key, run_name, files, assay, platform in (SYN_LIBRARIES if sequenced else []):
             for f in files:
-                uri = f"{SYN_ROOT}/{f.format(ds=ds)}"
+                uri = f"{SYN_ROOT}/{f.format(ds=ds, rel=SYN_RELEASE)}"
                 cur = conn.execute(
                     "INSERT INTO data_file(sample_id, uri, assay_code, platform_code, run_id, notes, recorded_by) VALUES (?,?,?,?,?,?,?)",
                     (ext[key], uri, assay, platform, _SYN_RUN[platform], f"Synthetic reads; LENS manifest run {run_name} ({ds}).", username))
@@ -603,17 +607,21 @@ DEMO_USERS = [  # username, display name, initials, role
 ]
 
 
-def reset_demo(conn, password):
+DEMO_STAGES = ("sequenced", "submitted")   # submitted: every extract handed to sequencing, no data files or sequencing QC yet
+
+
+def reset_demo(conn, password, stage="sequenced"):
     """Wipe the database and rebuild it with the demo accounts, the worked-example participant, three smaller ones and the two synthetic ones."""
+    sequenced = stage == "sequenced"
     from .db import reset_db
     reset_db(conn)
     for username, name, initials, role in DEMO_USERS:
         create_user(conn, username, name, initials, password, role)
     _ensure_operators(conn, password)
-    info = seed_demo(conn, "demo", second="reviewer")
-    info["extra"] = seed_extra_participants(conn, "demo")
-    info["extra"].update(seed_synthetic_participants(conn, "demo"))
-    info["qc_results"] = seed_demo_seq_qc(conn)
+    info = seed_demo(conn, "demo", second="reviewer", sequenced=sequenced)
+    info["extra"] = seed_extra_participants(conn, "demo", sequenced)
+    info["extra"].update(seed_synthetic_participants(conn, "demo", sequenced))
+    info["qc_results"] = seed_demo_seq_qc(conn) if sequenced else 0
     seed_demo_reagents(conn, "demo")
     conn.commit()
     return info

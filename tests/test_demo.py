@@ -177,3 +177,32 @@ def test_synthetic_participants_link_every_library(app, client):
         assert {r["material_code"] for r in rows} == {"DNA", "HMD", "RNA", "SCS"}
         if os.path.isdir(SYN_ROOT):                       # on the cluster: the linked files really exist
             assert all(os.path.exists(r["uri"]) for r in rows)
+
+
+def test_submitted_stage_stops_before_sequencing_data(app, client):
+    """--stage submitted: the same participants and tube histories, every extract handed to sequencing,
+    but no data files and no sequencing QC (the state the ingest pipeline starts from)."""
+    from lims.demo import seed_demo, seed_extra_participants, seed_synthetic_participants
+    with app.app_context():
+        conn = get_db()
+        _drop_fixture_participant(conn)
+        info = seed_demo(conn, "bob", sequenced=False)
+        extra = seed_extra_participants(conn, "bob", False)
+        syn = seed_synthetic_participants(conn, "bob", False)
+        conn.commit()
+        assert info["tubes"] > 0 and all(extra.values()) and syn == {"P105": 8, "P106": 8}
+        assert conn.execute("SELECT COUNT(*) FROM data_file").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM seq_qc").fetchone()[0] == 0
+        sent = conn.execute("SELECT COUNT(DISTINCT sample_id) FROM custody_event WHERE purpose='SEQ'").fetchone()[0]
+        assert sent >= 12          # the six synthetic extracts per participant, plus the worked example's
+
+
+def test_seed_demo_command_submitted_stage(app):
+    runner = app.test_cli_runner()
+    with app.app_context():
+        _drop_fixture_participant(get_db())
+        get_db().commit()
+        r = runner.invoke(args=["seed-demo", "--stage", "submitted", "--user", "bob"])
+        assert r.exit_code == 0, r.output
+        assert "submitted for sequencing" in r.output
+        assert get_db().execute("SELECT COUNT(*) FROM data_file").fetchone()[0] == 0
