@@ -440,7 +440,7 @@ def walkthrough():
         # 16. Data file with suggested name
         page.click("summary:has-text('Link a data file')")
         sel(page, "assay_code", "WGS"); sel(page, "platform_code", "ONT")
-        fill(page, "uri", f"gs://igi-mp-trial-data/ont/{HMD1}_tumor_DNA_WGS_ONT.bam")
+        fill(page, "uri", f"gs://example-igi-data/ont/{HMD1}_tumor_DNA_WGS_ONT.bam")
         fill(page, "run_id", "PAW12345"); fill(page, "checksum_md5", "9e107d9d372bb6826bd81d3542a419d6")
         fill(page, "pipeline", "dorado"); fill(page, "pipeline_version", "0.9.1")
         page.locator("form[action$='/files']").scroll_into_view_if_needed()

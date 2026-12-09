@@ -61,7 +61,7 @@ LIST_ENTRIES = [
 # Bench staff named in the nomenclature's worked example (display names are placeholders).
 OPERATORS = [("mf", "MF (demo operator)", "MF"), ("ken", "KEN (demo operator)", "KEN")]
 
-BUCKET = "gs://igi-mp-trial-data"
+BUCKET = "gs://example-igi-data"
 
 
 def _ensure_operators(conn, password=None):
