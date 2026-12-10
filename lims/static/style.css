@@ -134,7 +134,7 @@ select.rg-filled { outline:3px solid #86b6ef; outline-offset:1px; transition:out
 .rg-tests { display:flex; flex-wrap:wrap; gap:18px; }
 .rg-tests figure { margin:0; max-width:240px; }
 
-/* Processing dashboard */
+/* Analysis dashboard */
 .pd .small, .pd-runs .small, td.small, span.small, div.small { font-size:12px; }
 .pd-head { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
 .tile.pd-attn { border-color:#f0d48a; background:#fffbeb; }

@@ -1,4 +1,4 @@
-"""Processing dashboard: where every library and workflow run is, and what is waiting on a person.
+"""Analysis dashboard: where every library and workflow run is, and what is waiting on a person.
 
 Read-only. Built from the automation records (deliveries, libraries, runs, tasks); nothing here changes them.
 """

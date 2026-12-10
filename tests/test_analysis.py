@@ -1,4 +1,4 @@
-"""Processing dashboard (WP3) and run progress on PATCH /api/runs/<id>."""
+"""Analysis dashboard (WP3) and run progress on PATCH /api/runs/<id>."""
 from datetime import datetime, timezone
 
 from conftest import login
@@ -10,16 +10,16 @@ from test_automation_api import TOKEN, confirmed, post_qc, tubes, worker  # noqa
 
 def test_empty_dashboard_for_every_role(app, client):
     login(client, "vic")                                    # viewers see it too
-    r = client.get("/processing/")
+    r = client.get("/analysis/")
     assert r.status_code == 200
     page = r.get_data(as_text=True)
     assert "No runs are queued or running." in page and "Nothing is waiting." in page
-    assert 'href="/processing/"' in page                    # in the nav bar
-    assert client.get("/processing/data.json").get_json()["totals"]["running"] == 0
+    assert 'href="/analysis/"' in page                    # in the nav bar
+    assert client.get("/analysis/data.json").get_json()["totals"]["running"] == 0
 
 
 def test_dashboard_needs_a_login(app):
-    r = app.test_client().get("/processing/")
+    r = app.test_client().get("/analysis/")
     assert r.status_code in (302, 401)
 
 
@@ -66,7 +66,7 @@ def test_progress_rules(app, worker, client, tubes):
 def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     L = confirmed(worker, client, tubes)
     wes, rna = L["ad-wes-tumor"], L["ar-rna-tumor"]
-    d = client.get("/processing/data.json").get_json()
+    d = client.get("/analysis/data.json").get_json()
     assert {s["state"]: s["n"] for s in d["stages"]}["confirmed"] == 2
     rid = _qc_run(worker, sorted([wes, rna]))
     for lid in (wes, rna):
@@ -74,10 +74,10 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-10T12:00:00Z",
                                            "progress": {"tasks_completed": 3, "tasks_total": 12, "tasks_cached": 1,
                                                         "message": "STAR alignment"}}, headers=TOKEN)
-    d = client.get("/processing/data.json").get_json()
+    d = client.get("/analysis/data.json").get_json()
     assert d["totals"]["running"] == 1 and d["active"][0]["percent"] == 25
     assert "SQ00012" in [x["label"] for x in d["active"][0]["inputs"]]
-    page = client.get("/processing/").get_data(as_text=True)
+    page = client.get("/analysis/").get_data(as_text=True)
     assert "3 of 12 tasks" in page and "(1 reused)" in page and "STAR alignment" in page and 'aria-valuenow="25"' in page
     assert d["participants"][0]["participant"] == "P101" and d["participants"][0]["runs"]["qc"]["state"] == "running"
 
@@ -89,13 +89,13 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     worker.patch(f"/api/libraries/{wes}", json={"state": "eligible", "reason_code": "qc_pass"}, headers=TOKEN)
     worker.patch(f"/api/libraries/{rna}", json={"state": "blocked", "reason_code": "qc_fail"}, headers=TOKEN)
     worker.patch(f"/api/runs/{rid}", json={"state": "succeeded", "ended": "2099-01-01T00:00:00Z"}, headers=TOKEN)
-    d = client.get("/processing/data.json").get_json()
+    d = client.get("/analysis/data.json").get_json()
     assert d["totals"]["running"] == 0 and d["recent"][0]["run_id"] == rid and d["recent"][0]["state"] == "succeeded"
     assert [b["library_id"] for b in d["blocked"]] == [rna] and d["blocked"][0]["why"] == "QC fail"
     assert d["totals"]["needs_person"] == 1
     stages = {s["state"]: s["n"] for s in d["stages"]}
     assert (stages["eligible"], stages["blocked"], stages["confirmed"]) == (1, 1, 0)
-    page = client.get("/processing/").get_data(as_text=True)
+    page = client.get("/analysis/").get_data(as_text=True)
     assert "Blocked libraries" in page and "QC fail" in page
 
 

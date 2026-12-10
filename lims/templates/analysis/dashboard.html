@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Processing{% endblock %}
+{% block title %}Analysis{% endblock %}
 {% macro lib(x) -%}
 {%- if x.lims_number -%}<a class="pl st-{{ x.state }}" href="{{ url_for('main.go', q=x.lims_number) }}" title="{{ x.library_type or 'type not set' }} · {{ x.state|replace('_', ' ') }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</a>
 {%- else -%}<span class="pl st-{{ x.state }}" title="{{ x.library_type or 'type not set' }} · {{ x.state|replace('_', ' ') }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</span>{%- endif -%}
@@ -10,7 +10,7 @@
 {% block content %}
 <div class="card pd">
 <div class="pd-head">
-  <h1>Processing</h1>
+  <h1>Analysis</h1>
   <span class="muted small">Updated <time datetime="{{ d.generated }}">{{ d.generated[11:16] }} UTC</time> · refreshes every minute</span>
 </div>
 {% if d.automation.paused %}<div class="flash warn">Automation is paused: nothing new is launched until an admin resumes it. Runs already going carry on.</div>{% endif %}

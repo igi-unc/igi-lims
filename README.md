@@ -254,7 +254,7 @@ any two metrics, and a worst-first table. Filters narrow by participant, cohort,
 platform and workflow; points link to the tube. The page draws plain SVG (no chart library)
 and reads `/seq-qc/data.json`. The demo has fictional quick-qc results ("demo values").
 
-**Processing** (menu) is the automation dashboard: libraries by stage, runs in progress with task
+**Analysis** (menu) is the automation dashboard: libraries by stage, runs in progress with task
 progress, what is waiting on a person, each participant's latest run per workflow, and recent
 results. See `docs/AUTOMATION.md`.
 
