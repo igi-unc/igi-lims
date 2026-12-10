@@ -1,0 +1,5 @@
+{# QC menu tabs: active = 'samples' or 'sequencing' #}
+<nav class="qc-tabs" aria-label="QC sections">
+  <a href="{{ url_for('qc.samples') }}"{% if active == 'samples' %} aria-current="page"{% endif %}>Sample QC</a>
+  <a href="{{ url_for('seqqc.overview') }}"{% if active == 'sequencing' %} aria-current="page"{% endif %}>Sequencing QC</a>
+</nav>

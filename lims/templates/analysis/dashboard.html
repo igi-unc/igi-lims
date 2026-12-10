@@ -18,7 +18,7 @@
 <div class="tiles">
   <div class="tile"><div class="n">{{ d.totals.running }}</div><div class="muted small">running</div></div>
   <div class="tile"><div class="n">{{ d.totals.queued }}</div><div class="muted small">queued{% if d.automation.max_concurrent_runs %} (at most {{ d.automation.max_concurrent_runs }} run at once){% endif %}</div></div>
-  <div class="tile{% if d.totals.needs_person %} pd-attn{% endif %}"><div class="n">{{ d.totals.needs_person }}</div><div class="muted small">waiting on a person</div></div>
+  <a class="tile pd-link{% if d.totals.needs_person %} pd-attn{% endif %}" href="{{ url_for('queue.index') }}"><div class="n">{{ d.totals.needs_person }}</div><div class="muted small">waiting on a person: see Queue</div></a>
   <div class="tile"><div class="n">{{ d.totals.succeeded_7d }}</div><div class="muted small">succeeded, last 7 days</div></div>
   <div class="tile{% if d.totals.failed_7d %} pd-bad{% endif %}"><div class="n">{{ d.totals.failed_7d }}</div><div class="muted small">failed, last 7 days</div></div>
 </div>
@@ -57,38 +57,6 @@
 {% endfor %}
 </tbody></table>
 {% else %}<p class="muted">No runs are queued or running.</p>{% endif %}
-</div>
-
-<div class="card">
-<h2>Waiting on a person</h2>
-{% if not (d.deliveries or d.blocked or d.tasks) %}<p class="muted">Nothing is waiting.</p>{% endif %}
-{% set to_confirm = d.deliveries|selectattr('state', 'equalto', 'awaiting_association')|list %}
-{% set from_vendor = d.deliveries|selectattr('state', 'equalto', 'incomplete')|list %}
-{% if to_confirm %}
-<h3>Deliveries to confirm</h3>
-<table class="compact"><thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Reads files</th><th>Waiting</th></tr></thead><tbody>
-{% for x in to_confirm %}<tr><td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td><td class="num">{{ x.reads_files }}</td><td class="small">{{ x.waiting }}</td></tr>{% endfor %}
-</tbody></table>
-{% endif %}
-{% if d.blocked %}
-<h3>Blocked libraries</h3>
-<table class="compact"><thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th></tr></thead><tbody>
-{% for x in d.blocked %}<tr><td>{{ lib(x) }}</td><td>{% if x.participant %}<a href="{{ url_for('participants.detail', participant_id=x.participant) }}">{{ x.participant }}</a>{% endif %}</td><td>{{ x.why }}</td><td class="small">{{ x.waiting }}</td></tr>{% endfor %}
-</tbody></table>
-{% endif %}
-{% if d.tasks %}
-<h3>Open tasks</h3>
-<table class="compact"><thead><tr><th>Task</th><th>Kind</th><th>About</th><th>Assigned to</th><th>Open for</th></tr></thead><tbody>
-{% for t in d.tasks %}<tr><td><code>{{ t.task_id }}</code></td><td>{{ t.kind|replace('_', ' ') }}</td><td>{{ t.subject.type }} <code>{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}</td><td class="small">{{ t.assignees|join(', ') or '—' }}</td><td class="small">{{ t.waiting }}</td></tr>{% endfor %}
-</tbody></table>
-{% endif %}
-{% if from_vendor %}
-<h3>Waiting on the vendor</h3>
-<p class="muted small">Uploads that stopped before every listed file arrived. Nothing to do unless the vendor has finished.</p>
-<table class="compact"><thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Reads files</th><th>Last upload</th></tr></thead><tbody>
-{% for x in from_vendor %}<tr><td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td><td class="num">{{ x.reads_files }}</td><td class="small">{{ x.waiting }} ago</td></tr>{% endfor %}
-</tbody></table>
-{% endif %}
 </div>
 
 <div class="card">

@@ -21,10 +21,22 @@ def create_app(test_config=None):
     app.register_blueprint(auth.bp)
 
     from .views import main, samples, participants, admin, api, qcimport, demo, collections, printing, seqqc, reagents, \
-        automation, automation_api, analysis
+        automation, automation_api, analysis, queue
     for m in (main, samples, participants, admin, api, qcimport, demo, collections, printing, seqqc, reagents, automation,
-              automation_api, analysis):
+              automation_api, analysis, queue):
         app.register_blueprint(m.bp)
+
+    @app.context_processor
+    def queue_badge():
+        """How many things wait on a person, for the Queue menu item."""
+        from flask import g
+        if not getattr(g, "user", None) or g.user["role"] == "printer":
+            return {}
+        try:
+            from .dashboard import queue_count
+            return {"queue_count": queue_count(db.get_db())}
+        except Exception:                      # a database from before the automation tables
+            return {}
 
     @app.template_filter("yymmmdd")
     def yymmmdd(value):

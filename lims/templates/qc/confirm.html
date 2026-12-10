@@ -1,5 +1,5 @@
-{% extends "base.html" %}{% block title %}Import QC · IGI LIMS{% endblock %}{% block content %}
-<h1>Import QC <span class="muted">· {{ instrument }}</span></h1>
+{% extends "base.html" %}{% block title %}QC · Import instrument results{% endblock %}{% block content %}
+<h1>Import instrument results <span class="muted">· {{ instrument }}</span></h1>
 <p class="muted">File <code>{{ att.filename }}</code> (md5 {{ att.md5 }}) stored as attachment #{{ att.id }}. For each row, enter the tube the measurement belongs to and untick any value you do not want written. Rows with no tube are skipped.</p>
 <form method="post">
 <table>

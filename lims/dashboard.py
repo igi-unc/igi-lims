@@ -105,29 +105,6 @@ def build(conn, now=None):
             counts[r["state"]] = r["n"]
     stages = [{"state": k, "label": label, "help": help_, "n": counts[k]} for k, label, help_ in LIBRARY_STAGES]
 
-    # waiting on a person
-    deliveries = []
-    for d in conn.execute("SELECT * FROM delivery WHERE state IN ('awaiting_association','incomplete') ORDER BY id"):
-        n_files = conn.execute("SELECT count(*) AS n FROM delivery_file WHERE delivery_id=? AND is_reads=1",
-                               (d["id"],)).fetchone()["n"]
-        since_ts = _parse(d["completed_at"] or d["last_upload_at"])
-        deliveries.append({"delivery_id": A.fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"],
-                           "state": d["state"], "reads_files": n_files,
-                           "waiting": duration((now - since_ts).total_seconds()) if since_ts else ""})
-    blocked = []
-    for lib in conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
-                            "WHERE l.state='blocked' ORDER BY l.state_changed_at"):
-        qc, ident = A.qc_results(conn, lib)
-        qc_ok, id_ok = A.gate_status(conn, lib)
-        why = [f"{name} {status or 'not recorded'}" for name, status, ok in
-               (("QC", qc["status"], qc_ok), ("identity", ident["status"], id_ok)) if not ok]
-        blocked.append({**_lib_chip(lib["id"], lib["output_id"], lib["library_type"], lib["state"], lib["serial"], types),
-                        "participant": lib["participant_id"], "why": ", ".join(why) or "see the library",
-                        "waiting": duration((now - _parse(lib["state_changed_at"])).total_seconds())})
-    tasks = [A.task_dict(conn, t) for t in conn.execute("SELECT * FROM task WHERE state='open' ORDER BY id")]
-    for t in tasks:
-        t["waiting"] = duration((now - _parse(t["created"])).total_seconds())
-
     # per participant: each library's stage and the latest run of each workflow
     parts = {}
     for lib in conn.execute("SELECT l.id, l.output_id, l.library_type, l.state, s.serial, s.participant_id FROM library l "
@@ -160,9 +137,86 @@ def build(conn, now=None):
         "generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "automation": auto,
         "totals": {"running": sum(1 for r in active_v if r["state"] == "running"),
                    "queued": sum(1 for r in active_v if r["state"] == "queued"),
-                   "needs_person": sum(1 for d in deliveries if d["state"] == "awaiting_association") + len(blocked) + len(tasks),
+                   "needs_person": queue_count(conn),
                    "succeeded_7d": fin.get("succeeded", 0), "failed_7d": fin.get("failed", 0)},
         "active": active_v, "recent": recent_v, "recent_days": RECENT_DAYS, "stages": stages,
-        "deliveries": deliveries, "blocked": blocked, "tasks": tasks,
         "participants": participants, "workflows": wf_seen,
     }
+
+
+# ------------------------------------------------------------------ the Queue: what is waiting on a person
+
+def queue_count(conn):
+    """Deliveries to confirm + blocked libraries + open tasks (the menu badge)."""
+    n = 0
+    for sql in ("SELECT count(*) AS n FROM delivery WHERE state='awaiting_association'",
+                "SELECT count(*) AS n FROM library WHERE state='blocked'",
+                "SELECT count(*) AS n FROM task WHERE state='open'"):
+        n += conn.execute(sql).fetchone()["n"]
+    return n
+
+
+GATE_LABELS = {"qc_status": "QC result", "same_person": "identity check"}
+
+
+def _library_option(lib):
+    bits = [lib["output_id"] or f"L{lib['library_id']}", lib["library_type"] or "type not set"]
+    if lib["lims_number"]:
+        bits.append(f"tube {lib['lims_number']}")
+    if lib["participant"]:
+        bits.append(lib["participant"])
+    return " · ".join(bits)
+
+
+def _delivery_card(conn, d, now):
+    det = A.delivery_detail(conn, d["id"])
+    reads = [f for f in det["files"] if f["is_reads"]]
+    groups = []
+    for lib in det["libraries"]:
+        if lib["state"] != "proposed":
+            continue
+        submitted = lib["submitted_at"] is not None
+        groups.append({"library_id": lib["library_id"], "label": _library_option(lib), "submitted": submitted,
+                       "lims_number": lib["lims_number"], "library_type": lib["library_type"],
+                       "output_id": lib["output_id"], "participant": lib["participant"]})
+    since = _parse(d["completed_at"] or d["last_upload_at"])
+    return {"delivery_id": det["delivery_id"], "vendor": det["vendor"], "folder": det["folder"],
+            "waiting": duration((now - since).total_seconds()) if since else "",
+            "files": [{"path": f["incoming_path"], "name": f["incoming_path"].split("/", 1)[-1], "size": f["size"],
+                       "library_id": f["library_id"], "ignored": f["ignored"]} for f in reads],
+            "other_files": len(det["files"]) - len(reads), "groups": groups}
+
+
+def queue(conn, now=None):
+    now = now or datetime.now(timezone.utc)
+    types = A.library_types()
+    deliveries, from_vendor = [], []
+    for d in conn.execute("SELECT * FROM delivery WHERE state IN ('awaiting_association','incomplete') ORDER BY id"):
+        if d["state"] == "awaiting_association":
+            deliveries.append(_delivery_card(conn, d, now))
+        else:
+            since = _parse(d["last_upload_at"])
+            n = conn.execute("SELECT count(*) AS n FROM delivery_file WHERE delivery_id=? AND is_reads=1",
+                             (d["id"],)).fetchone()["n"]
+            from_vendor.append({"delivery_id": A.fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"],
+                                "reads_files": n, "waiting": duration((now - since).total_seconds()) if since else ""})
+    waiting_libs = [{"library_id": lib["library_id"], "label": _library_option(lib)}
+                    for lib in A.list_libraries(conn, ["submitted"])]
+    blocked = []
+    for row in conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
+                            "WHERE l.state='blocked' ORDER BY l.state_changed_at"):
+        qc, ident = A.qc_results(conn, row)
+        qc_ok, id_ok = A.gate_status(conn, row)
+        failing = [{"gate": gate, "label": GATE_LABELS[gate], "status": status or "not recorded"}
+                   for gate, status, ok in (("qc_status", qc["status"], qc_ok), ("same_person", ident["status"], id_ok))
+                   if not ok]
+        blocked.append({**_lib_chip(row["id"], row["output_id"], row["library_type"], row["state"], row["serial"], types),
+                        "participant": row["participant_id"], "failing": failing,
+                        "why": ", ".join(f"{f['label']} {f['status']}" for f in failing) or "see the library",
+                        "waiting": duration((now - _parse(row["state_changed_at"])).total_seconds())})
+    tasks = [A.task_dict(conn, t) for t in conn.execute("SELECT * FROM task WHERE state='open' ORDER BY id")]
+    for t in tasks:
+        t["waiting"] = duration((now - _parse(t["created"])).total_seconds())
+    return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
+            "blocked": blocked, "tasks": tasks, "waiting_libraries": waiting_libs,
+            "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}

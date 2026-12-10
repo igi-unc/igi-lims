@@ -1,8 +1,9 @@
 {% extends "base.html" %}
-{% block title %}Sequencing QC{% endblock %}
+{% block title %}QC · Sequencing QC{% endblock %}
 {% block content %}
 <div class="card">
-<h1>Sequencing QC</h1>
+<h1>QC</h1>
+{% set active = 'sequencing' %}{% include "qc/_tabs.html" %}
 {% if not n_results %}
 <p class="muted">No QC results yet. The QC workflow (quick-qc) posts them through the data librarian
 (<code>POST /api/samples/&lt;key&gt;/qc</code>); each library then appears here and on its tube's page.</p>

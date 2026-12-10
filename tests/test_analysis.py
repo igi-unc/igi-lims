@@ -13,8 +13,11 @@ def test_empty_dashboard_for_every_role(app, client):
     r = client.get("/analysis/")
     assert r.status_code == 200
     page = r.get_data(as_text=True)
-    assert "No runs are queued or running." in page and "Nothing is waiting." in page
-    assert 'href="/analysis/"' in page                    # in the nav bar
+    assert "No runs are queued or running." in page
+    for href, label in (("/queue/", "Queue"), ("/analysis/", "Analysis"), ("/qc/", "QC")):
+        assert f'href="{href}">{label}' in page             # the menu
+    assert "Import QC</a>" not in page and "Sequencing QC</a>" not in page.split("<main>")[0]
+    assert "Nothing is waiting." in client.get("/queue/").get_data(as_text=True)
     assert client.get("/analysis/data.json").get_json()["totals"]["running"] == 0
 
 
@@ -91,12 +94,17 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     worker.patch(f"/api/runs/{rid}", json={"state": "succeeded", "ended": "2099-01-01T00:00:00Z"}, headers=TOKEN)
     d = client.get("/analysis/data.json").get_json()
     assert d["totals"]["running"] == 0 and d["recent"][0]["run_id"] == rid and d["recent"][0]["state"] == "succeeded"
-    assert [b["library_id"] for b in d["blocked"]] == [rna] and d["blocked"][0]["why"] == "QC fail"
     assert d["totals"]["needs_person"] == 1
+    q = client.get("/queue/data.json").get_json()
+    assert [b["library_id"] for b in q["blocked"]] == [rna] and q["blocked"][0]["why"] == "QC result fail"
+    assert [f["gate"] for f in q["blocked"][0]["failing"]] == ["qc_status"]
     stages = {s["state"]: s["n"] for s in d["stages"]}
     assert (stages["eligible"], stages["blocked"], stages["confirmed"]) == (1, 1, 0)
     page = client.get("/analysis/").get_data(as_text=True)
-    assert "Blocked libraries" in page and "QC fail" in page
+    assert "Blocked libraries" not in page and 'href="/queue/"' in page
+    queue = client.get("/queue/").get_data(as_text=True)
+    assert "Blocked libraries" in queue and "QC result (fail)" in queue and f'data-library="{rna}"' in queue
+    assert 'Queue <span class="badge">1</span>' in queue
 
 
 def test_stale_and_durations(app, worker, client, tubes):

@@ -62,7 +62,26 @@ progress-only update writes no audit row, and the message never reaches Slack.
 **Analysis** (menu, every role) shows where things are: counts of running, queued and waiting
 work; libraries by stage (submitted, data in, confirmed, in QC, eligible, blocked); runs in
 progress with their inputs, task progress, last message and time running (flagged when no progress
-has arrived for 30 minutes); what is waiting on a person (deliveries to confirm, blocked libraries
-and why, open tasks; uploads still waiting on the vendor are listed separately); each participant's
-libraries by stage and latest run per workflow; and runs finished in the last 14 days. It reloads
-every minute while the tab is visible. The same data is at `/analysis/data.json` (session login).
+has arrived for 30 minutes); how many things wait on a person (linking to the Queue); each
+participant's libraries by stage and latest run per workflow; and runs finished in the last 14 days.
+It reloads every minute while the tab is visible. The same data is at `/analysis/data.json` (session
+login).
+
+## Queue
+
+**Queue** (menu, with a count of waiting items) lists what waits on a person and holds the
+person-only actions, which post to the session routes above:
+
+* **Deliveries to confirm.** One card per delivery whose files all arrived and matched their
+  checksums. The worker's proposed libraries are filled in; each can be swapped for a submitted
+  library still waiting for data, or for a library with no submission (enter its tube and type).
+  Each reads file is assigned to a library or ignored. Confirm posts
+  `{libraries: [{library_id?, lims_number?, library_type?, reason?, files}], ignored}` to
+  `/deliveries/<id>/confirm`; a library left with no files is not sent, which releases that proposal.
+* **Blocked libraries**, with the gate that failed. Admit posts the gate and a reason to
+  `/libraries/<id>/bypass`; the recorded result is kept.
+* **Open tasks.** Close, with an optional note.
+* **Waiting on the vendor.** Uploads that stopped early; close one without full verification,
+  with a reason, once the vendor says it is finished.
+
+Viewers see the lists without the actions. The data is at `/queue/data.json` (session login).
