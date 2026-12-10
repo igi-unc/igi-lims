@@ -183,3 +183,15 @@ a.tile.pd-link:hover { text-decoration:none; border-color:var(--accent); }
 form.qinline { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .qd-problems ul, td .flash ul { margin:0; padding-left:18px; }
 form.qb select { width:auto; }
+
+/* Libraries by stage: the main line, with Blocked branching off below In QC */
+.pd-stages { overflow-x:auto; }
+.pd-stages .pd-flow { flex-wrap:nowrap; }
+.pd-side { display:flex; margin:2px 0 4px; padding-left:calc(3 * (110px + 6px + 40px)); }
+.pd-branch { position:relative; padding:8px 14px; border-radius:6px; min-width:110px; margin-top:14px; }
+.pd-branch::before { content:""; position:absolute; left:22px; top:-14px; height:14px; border-left:2px solid #d1d5db; }
+.pd-branch .n { font-size:20px; font-weight:700; margin-right:4px; }
+.pd-branch .k { font-size:13px; margin-right:8px; }
+.st-analysis { background:#c7d2fe; color:#3730a3; }
+.st-summarizing { background:#ccfbf1; color:#115e59; }
+.st-reports { background:#bbf7d0; color:#14532d; font-weight:600; }

@@ -46,6 +46,7 @@ TOKEN_LIBRARY_MOVES = {("confirmed", "qc_running"), ("qc_running", "eligible"), 
                        ("qc_running", "confirmed"), ("eligible", "blocked")}
 REASON_CODES = ("qc_pass", "qc_fail", "identity_pass", "identity_fail", "identity_na", "qc_run_failed")
 # queued -> failed is a launch that never started (bad image, quota): the worker records it with a detail_code.
+RUN_PHASES = ("engine", "summarizing")       # contract RunPhase: the workflow's tasks, then publishing results
 RUN_MOVES = {("queued", "running"), ("running", "succeeded"), ("running", "failed"), ("queued", "failed")}
 
 RE = {
@@ -683,7 +684,8 @@ def run_progress(r):
     if r["progress_updated"] is None:
         return None
     return {"tasks_completed": r["progress_completed"], "tasks_total": r["progress_total"],
-            "tasks_cached": r["progress_cached"] or 0, "message": r["progress_message"], "updated": r["progress_updated"]}
+            "tasks_cached": r["progress_cached"] or 0, "message": r["progress_message"],
+            "phase": r["progress_phase"] or "engine", "updated": r["progress_updated"]}
 
 
 def _input_states(workflow):
@@ -777,9 +779,9 @@ def create_run(conn, body):
 
 def _progress(value, problems):
     """Validate a progress object (contract RunProgressPatch) into column values."""
-    if not isinstance(value, dict) or set(value) - {"tasks_completed", "tasks_total", "tasks_cached", "message"} \
+    if not isinstance(value, dict) or set(value) - {"tasks_completed", "tasks_total", "tasks_cached", "message", "phase"} \
             or "tasks_completed" not in value:
-        problems.append("progress needs tasks_completed and may carry tasks_total, tasks_cached and message")
+        problems.append("progress needs tasks_completed and may carry tasks_total, tasks_cached, message and phase")
         return {}
     out = {}
     for k, col in (("tasks_completed", "progress_completed"), ("tasks_total", "progress_total"),
@@ -792,6 +794,10 @@ def _progress(value, problems):
     if msg is not None and (not isinstance(msg, str) or len(msg) > 500):
         problems.append("progress.message must be text of at most 500 characters")
     out["progress_message"] = msg.strip() or None if isinstance(msg, str) else None
+    phase = value.get("phase", "engine")
+    if phase not in RUN_PHASES:
+        problems.append("progress.phase must be " + " or ".join(RUN_PHASES))
+    out["progress_phase"] = phase
     return out
 
 
@@ -845,8 +851,9 @@ def update_run(conn, run_id, body):
     changes["state"] = new
     if progress is not None:
         conn.execute("UPDATE workflow_run SET progress_completed=?, progress_total=?, progress_cached=?, progress_message=?, "
-                     "progress_updated=? WHERE id=?", (progress["progress_completed"], progress["progress_total"],
-                                                       progress["progress_cached"], progress["progress_message"], now(), r["id"]))
+                     "progress_phase=?, progress_updated=? WHERE id=?",
+                     (progress["progress_completed"], progress["progress_total"], progress["progress_cached"],
+                      progress["progress_message"], progress["progress_phase"], now(), r["id"]))
     if audited or progress is None:
         sets = ", ".join(f"{k}=?" for k in changes)
         conn.execute(f"UPDATE workflow_run SET {sets} WHERE id=?", tuple(changes.values()) + (r["id"],))

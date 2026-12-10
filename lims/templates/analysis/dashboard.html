@@ -24,10 +24,16 @@
 </div>
 
 <h2>Libraries by stage</h2>
+<div class="pd-stages">
 <ol class="pd-flow">
   {% for s in d.stages %}<li class="st-{{ s.state }}" title="{{ s.help }}"><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></li>{% endfor %}
 </ol>
-<p class="muted small">Submitted → data in → confirmed by a person → QC → eligible for analysis, or blocked until a person decides. Hover a stage for what it means.</p>
+<div class="pd-side">
+  {% for s in d.side_stages %}<div class="pd-branch st-{{ s.state }}" title="{{ s.help }}"><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span>
+    <span class="small">from QC or the identity check{% if s.n %} · <a href="{{ url_for('queue.index') }}">see Queue</a>{% endif %}</span></div>{% endfor %}
+</div>
+</div>
+<p class="muted small">Submitted → data in → confirmed by a person → QC → eligible → analysis workflows → results summarized → reports. A library that fails QC or the identity check leaves the line as blocked until a person admits it. Hover a stage for what it means.</p>
 </div>
 
 <div class="card">

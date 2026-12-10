@@ -98,8 +98,34 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     q = client.get("/queue/data.json").get_json()
     assert [b["library_id"] for b in q["blocked"]] == [rna] and q["blocked"][0]["why"] == "QC result fail"
     assert [f["gate"] for f in q["blocked"][0]["failing"]] == ["qc_status"]
-    stages = {s["state"]: s["n"] for s in d["stages"]}
+    stages = {s["state"]: s["n"] for s in d["stages"] + d["side_stages"]}
     assert (stages["eligible"], stages["blocked"], stages["confirmed"]) == (1, 1, 0)
+    assert [s["state"] for s in d["stages"]][-3:] == ["analysis", "summarizing", "reports"]
+
+    # an analysis workflow on the eligible library: running workflows -> summarizing results -> reports available
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "library_ids": [wes],
+                                          "reason": "dashboard test"})
+    assert r.status_code == 200, r.get_json()
+    arid = r.get_json()["run_id"]
+
+    def stage_of_wes():
+        d = client.get("/analysis/data.json").get_json()
+        return {s["state"]: s["n"] for s in d["stages"]}, d
+    st, _ = stage_of_wes()
+    assert (st["eligible"], st["analysis"]) == (0, 1)                 # queued counts as running workflows
+    worker.patch(f"/api/runs/{arid}", json={"state": "running", "started": "2026-12-10T13:00:00Z",
+                                            "progress": {"tasks_completed": 5, "phase": "engine"}}, headers=TOKEN)
+    assert stage_of_wes()[0]["analysis"] == 1
+    worker.patch(f"/api/runs/{arid}", json={"progress": {"tasks_completed": 9, "phase": "summarizing"}}, headers=TOKEN)
+    st, d = stage_of_wes()
+    assert (st["analysis"], st["summarizing"]) == (0, 1)
+    worker.patch(f"/api/runs/{arid}", json={"state": "succeeded", "ended": "2099-01-01T00:00:01Z"}, headers=TOKEN)
+    st, d = stage_of_wes()
+    assert (st["summarizing"], st["reports"], st["eligible"]) == (0, 1, 0)
+    chips = {x["library_id"]: x["state"] for x in d["participants"][0]["libraries"]}
+    assert chips[wes] == "reports" and chips[rna] == "blocked"
+    assert worker.patch(f"/api/runs/{arid}", json={"progress": {"tasks_completed": 1, "phase": "later"}},
+                        headers=TOKEN).status_code in (400, 409)
     page = client.get("/analysis/").get_data(as_text=True)
     assert "Blocked libraries" not in page and 'href="/queue/"' in page
     queue = client.get("/queue/").get_data(as_text=True)

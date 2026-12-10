@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS workflow_run (
     progress_total     INTEGER,
     progress_cached    INTEGER,
     progress_message   TEXT,
+    progress_phase     TEXT,                           -- engine | summarizing
     progress_updated   TEXT,
     UNIQUE (idempotency_key, attempt)
 );

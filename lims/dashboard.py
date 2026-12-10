@@ -9,14 +9,48 @@ from . import automation as A
 from .db import format_serial
 
 # Library states in pipeline order, with the label people see.
+# The main line a library moves along. The last three are not library states: they come from the analysis runs
+# (every workflow except QC) that use an eligible library (library_stage).
 LIBRARY_STAGES = [
     ("submitted", "Submitted", "sent for sequencing; no data yet"),
     ("proposed", "Data in", "files arrived; waiting for a person to confirm them"),
     ("confirmed", "Confirmed", "waiting for QC to start"),
     ("qc_running", "In QC", "the QC workflow is running"),
-    ("eligible", "Eligible", "passed the gate; ready for analysis"),
-    ("blocked", "Blocked", "failed QC or the identity check; a person decides"),
+    ("eligible", "Eligible", "passed the gate; no analysis started yet"),
+    ("analysis", "Running workflows", "an analysis workflow that uses it is queued or running"),
+    ("summarizing", "Summarizing results", "the workflow finished; its results are being collected and published"),
+    ("reports", "Reports available", "an analysis workflow that used it finished; its results are published"),
 ]
+# Off the main line: a library leaves it here when QC or the identity check fails, until a person decides.
+SIDE_STAGES = [("blocked", "Blocked", "failed QC or the identity check; a person decides")]
+ALL_STAGES = LIBRARY_STAGES + SIDE_STAGES
+
+
+def analysis_by_library(conn):
+    """{library_id: stage} for eligible libraries used by analysis runs: analysis (queued or running),
+    summarizing (running, the runner publishing results) or reports (a succeeded run). A new run in flight wins
+    over results already published."""
+    qc = [n for n, w in A.workflow_config()["workflows"].items() if w.get("trigger") == "on_confirmation"]
+    q = ("SELECT i.library_id, r.state, r.progress_phase FROM workflow_run_input i JOIN workflow_run r ON r.id = i.run_id "
+         "JOIN library l ON l.id = i.library_id WHERE l.state='eligible'")
+    if qc:
+        q += " AND r.workflow NOT IN (%s)" % ",".join("?" * len(qc))
+    rank = {"reports": 1, "summarizing": 2, "analysis": 3}
+    out = {}
+    for r in conn.execute(q, qc):
+        if r["state"] in ("queued", "running"):
+            st = "summarizing" if r["state"] == "running" and r["progress_phase"] == "summarizing" else "analysis"
+        elif r["state"] == "succeeded":
+            st = "reports"
+        else:
+            continue
+        if rank[st] > rank.get(out.get(r["library_id"]), 0):
+            out[r["library_id"]] = st
+    return out
+
+
+def library_stage(state, library_id, analysis):
+    return analysis.get(library_id, "eligible") if state == "eligible" else state
 RECENT_DAYS = 14
 STALE_MINUTES = 30          # a running run whose progress is older than this is flagged
 
@@ -100,18 +134,22 @@ def build(conn, now=None):
     recent_v = [_run_view(r, inputs, now) for r in recent]
 
     # library funnel
-    counts = {k: 0 for k, _, _ in LIBRARY_STAGES}
-    for r in conn.execute("SELECT state, count(*) AS n FROM library GROUP BY state"):
-        if r["state"] in counts:
-            counts[r["state"]] = r["n"]
+    analysis = analysis_by_library(conn)
+    counts = {k: 0 for k, _, _ in ALL_STAGES}
+    for r in conn.execute("SELECT id, state FROM library"):
+        st = library_stage(r["state"], r["id"], analysis)
+        if st in counts:
+            counts[st] += 1
     stages = [{"state": k, "label": label, "help": help_, "n": counts[k]} for k, label, help_ in LIBRARY_STAGES]
+    side = [{"state": k, "label": label, "help": help_, "n": counts[k]} for k, label, help_ in SIDE_STAGES]
 
     # per participant: each library's stage and the latest run of each workflow
     parts = {}
     for lib in conn.execute("SELECT l.id, l.output_id, l.library_type, l.state, s.serial, s.participant_id FROM library l "
                             "JOIN sample s ON s.sample_id = l.sample_id WHERE l.state <> 'withdrawn' ORDER BY l.id"):
         parts.setdefault(lib["participant_id"], {"libraries": [], "runs": {}})["libraries"].append(
-            _lib_chip(lib["id"], lib["output_id"], lib["library_type"], lib["state"], lib["serial"], types))
+            _lib_chip(lib["id"], lib["output_id"], lib["library_type"], library_stage(lib["state"], lib["id"], analysis),
+                      lib["serial"], types))
     for r in conn.execute("SELECT * FROM workflow_run ORDER BY id"):
         p = parts.setdefault(r["participant_id"], {"libraries": [], "runs": {}})
         p["runs"][r["workflow"]] = {"run_id": A.fmt("r", r["id"]), "state": r["state"], "attempt": r["attempt"],
@@ -124,7 +162,7 @@ def build(conn, now=None):
         libs = parts[pid]["libraries"]
         participants.append({"participant": pid, "libraries": libs, "runs": parts[pid]["runs"],
                              "stage_counts": [(k, label, sum(1 for x in libs if x["state"] == k))
-                                              for k, label, _ in LIBRARY_STAGES],
+                                              for k, label, _ in ALL_STAGES],
                              "furthest": max((order.get(x["state"], -1) for x in libs), default=-1)})
     wf_seen = [w for w in workflows if any(w in p["runs"] for p in participants)]
     wf_seen += sorted({w for p in participants for w in p["runs"]} - set(wf_seen))
@@ -140,7 +178,7 @@ def build(conn, now=None):
                    "queued": sum(1 for r in active_v if r["state"] == "queued"),
                    "needs_person": queue_count(conn),
                    "succeeded_7d": fin.get("succeeded", 0), "failed_7d": fin.get("failed", 0)},
-        "active": active_v, "recent": recent_v, "recent_days": RECENT_DAYS, "stages": stages,
+        "active": active_v, "recent": recent_v, "recent_days": RECENT_DAYS, "stages": stages, "side_stages": side,
         "participants": participants, "workflows": wf_seen,
     }
 
