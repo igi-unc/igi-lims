@@ -192,6 +192,16 @@ form.qb select { width:auto; }
 .pd-branch::before { content:""; position:absolute; left:22px; top:-14px; height:14px; border-left:2px solid #d1d5db; }
 .pd-branch .n { font-size:20px; font-weight:700; margin-right:4px; }
 .pd-branch .k { font-size:13px; margin-right:8px; }
+.pd-stage { cursor:pointer; }
+.pd-stage:hover, .pd-stage:focus-visible { filter:brightness(0.93); outline:none; }
+.pd-stage[aria-expanded="true"] { box-shadow:inset 0 -3px 0 currentColor; }
+.pd-list { border:1px solid #e5e7eb; border-radius:6px; padding:8px 12px; margin:8px 0; }
+.pd-list h3 { margin:0 0 6px; font-size:15px; }
+.pd-pop { position:absolute; z-index:50; background:#fff; border:1px solid #d1d5db; border-radius:6px;
+          box-shadow:0 4px 14px rgba(0,0,0,.12); padding:8px 10px; font-size:13px; max-width:420px; }
+.pd-pop ul { list-style:none; margin:6px 0 0; padding:0; }
+.pd-pop li { margin:3px 0; }
+.pd-pop-head .muted { display:block; font-size:12px; }
 .st-analysis { background:#c7d2fe; color:#3730a3; }
 .st-summarizing { background:#ccfbf1; color:#115e59; }
 .st-reports { background:#bbf7d0; color:#14532d; font-weight:600; }

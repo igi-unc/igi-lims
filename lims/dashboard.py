@@ -118,6 +118,10 @@ def _run_view(r, inputs, now):
             "progress": p, "percent": pct, "stale": stale, "inputs": inputs.get(r["id"], [])}
 
 
+STAGE_LIST_MAX = 200      # libraries listed under a clicked stage; the rest are counted
+STAGE_HOVER_MAX = 9       # a stage with at most this many libraries lists them on hover
+
+
 def build(conn, now=None):
     now = now or datetime.now(timezone.utc)
     types = A.library_types()
@@ -135,13 +139,21 @@ def build(conn, now=None):
 
     # library funnel
     analysis = analysis_by_library(conn)
-    counts = {k: 0 for k, _, _ in ALL_STAGES}
-    for r in conn.execute("SELECT id, state FROM library"):
+    members = {k: [] for k, _, _ in ALL_STAGES}
+    for r in conn.execute("SELECT l.id, l.output_id, l.library_type, l.state, s.serial, s.participant_id FROM library l "
+                          "LEFT JOIN sample s ON s.sample_id = l.sample_id ORDER BY l.id"):
         st = library_stage(r["state"], r["id"], analysis)
-        if st in counts:
-            counts[st] += 1
-    stages = [{"state": k, "label": label, "help": help_, "n": counts[k]} for k, label, help_ in LIBRARY_STAGES]
-    side = [{"state": k, "label": label, "help": help_, "n": counts[k]} for k, label, help_ in SIDE_STAGES]
+        if st in members:
+            chip = _lib_chip(r["id"], r["output_id"], r["library_type"], st, r["serial"], types)
+            chip["participant"] = r["participant_id"]
+            members[st].append(chip)
+
+    def stage(k, label, help_):
+        libs = members[k]
+        return {"state": k, "label": label, "help": help_, "n": len(libs), "libraries": libs[:STAGE_LIST_MAX],
+                "more": max(0, len(libs) - STAGE_LIST_MAX)}
+    stages = [stage(*s) for s in LIBRARY_STAGES]
+    side = [stage(*s) for s in SIDE_STAGES]
 
     # per participant: each library's stage and the latest run of each workflow
     parts = {}
@@ -179,6 +191,7 @@ def build(conn, now=None):
                    "needs_person": queue_count(conn),
                    "succeeded_7d": fin.get("succeeded", 0), "failed_7d": fin.get("failed", 0)},
         "active": active_v, "recent": recent_v, "recent_days": RECENT_DAYS, "stages": stages, "side_stages": side,
+        "hover_max": STAGE_HOVER_MAX,
         "participants": participants, "workflows": wf_seen,
     }
 

@@ -71,6 +71,15 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     wes, rna = L["ad-wes-tumor"], L["ar-rna-tumor"]
     d = client.get("/analysis/data.json").get_json()
     assert {s["state"]: s["n"] for s in d["stages"]}["confirmed"] == 2
+    conf = next(s for s in d["stages"] if s["state"] == "confirmed")
+    assert sorted(x["library_id"] for x in conf["libraries"]) == sorted([wes, rna])
+    assert {x["participant"] for x in conf["libraries"]} == {"P101"}
+    page = client.get("/analysis/").get_data(as_text=True)
+    # every stage, Blocked included, is clickable and has a list; only stages with 1-9 libraries get a hover list
+    for k in ("submitted", "proposed", "confirmed", "qc_running", "eligible", "analysis", "summarizing", "reports", "blocked"):
+        assert f'data-stage="{k}"' in page and f'id="pd-list-{k}"' in page
+    assert 'id="pd-pop-confirmed"' in page and 'id="pd-pop-blocked"' not in page
+    assert "from QC or the identity check" not in page
     rid = _qc_run(worker, sorted([wes, rna]))
     for lid in (wes, rna):
         worker.patch(f"/api/libraries/{lid}", json={"state": "qc_running", "run_id": rid}, headers=TOKEN)

@@ -24,16 +24,35 @@
 </div>
 
 <h2>Libraries by stage</h2>
+{% macro stage_attrs(s, extra='') -%}
+class="pd-stage {{ extra }} st-{{ s.state }}" role="button" tabindex="0" data-stage="{{ s.state }}" data-n="{{ s.n }}"
+aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <= d.hover_max) %} title="{{ s.help }}"{% endif %}
+{%- endmacro %}
 <div class="pd-stages">
 <ol class="pd-flow">
-  {% for s in d.stages %}<li class="st-{{ s.state }}" title="{{ s.help }}"><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></li>{% endfor %}
+  {% for s in d.stages %}<li {{ stage_attrs(s) }}><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></li>{% endfor %}
 </ol>
 <div class="pd-side">
-  {% for s in d.side_stages %}<div class="pd-branch st-{{ s.state }}" title="{{ s.help }}"><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span>
-    <span class="small">from QC or the identity check{% if s.n %} · <a href="{{ url_for('queue.index') }}">see Queue</a>{% endif %}</span></div>{% endfor %}
+  {% for s in d.side_stages %}<div {{ stage_attrs(s, 'pd-branch') }}><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></div>{% endfor %}
 </div>
 </div>
-<p class="muted small">Submitted → data in → confirmed by a person → QC → eligible → analysis workflows → results summarized → reports. A library that fails QC or the identity check leaves the line as blocked until a person admits it. Hover a stage for what it means.</p>
+{% for s in d.stages + d.side_stages %}
+{% if 0 < s.n <= d.hover_max %}<template id="pd-pop-{{ s.state }}"><div class="pd-pop-head"><b>{{ s.label }}</b> <span class="muted">{{ s.help }}</span></div>
+<ul>{% for x in s.libraries %}<li><span class="pl st-{{ x.state }}">{{ x.label }}</span> <span class="muted">{{ x.library_type or 'type not set' }}{% if x.participant %} · {{ x.participant }}{% endif %}</span></li>{% endfor %}</ul></template>{% endif %}
+<section class="pd-list" id="pd-list-{{ s.state }}" hidden>
+  <h3>{{ s.label }} <span class="muted small">{{ s.n }} librar{{ 'y' if s.n == 1 else 'ies' }} · {{ s.help }}</span></h3>
+  {% if s.state == 'blocked' and s.n %}<p class="small">A person admits a blocked library (or leaves it blocked) in the <a href="{{ url_for('queue.index') }}">Queue</a>.</p>{% endif %}
+  {% if s.libraries %}
+  <table class="compact"><thead><tr><th>Library</th><th>Type</th><th>Participant</th><th>LIMS number</th></tr></thead><tbody>
+  {% for x in s.libraries %}<tr><td>{{ lib(x) }}</td><td>{{ x.library_type or '—' }}</td>
+    <td>{% if x.participant %}<a href="{{ url_for('participants.detail', participant_id=x.participant) }}">{{ x.participant }}</a>{% else %}—{% endif %}</td>
+    <td>{% if x.lims_number %}<code>{{ x.lims_number }}</code>{% else %}—{% endif %}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if s.more %}<p class="muted small">and {{ s.more }} more</p>{% endif %}
+  {% else %}<p class="muted small">No libraries at this stage.</p>{% endif %}
+</section>
+{% endfor %}
+<p class="muted small">Submitted → data in → confirmed by a person → QC → eligible → analysis workflows → results summarized → reports. A library that fails QC or the identity check leaves the line as blocked until a person admits it. Click a stage to list its libraries; a stage with fewer than 10 lists them on hover.</p>
 </div>
 
 <div class="card">
@@ -107,6 +126,42 @@
 {% else %}<p class="muted">No runs finished recently.</p>{% endif %}
 </div>
 <script>
+// Stages: a click lists the stage's libraries below (kept in the URL hash, so the minute reload keeps it open);
+// hovering or focusing a stage with fewer than 10 libraries shows them in a small popover.
+(function () {
+  var boxes = document.querySelectorAll(".pd-stage");
+  function open(k) {
+    boxes.forEach(function (b) { b.setAttribute("aria-expanded", b.dataset.stage === k ? "true" : "false"); });
+    document.querySelectorAll(".pd-list").forEach(function (p) { p.hidden = p.id !== "pd-list-" + k; });
+    history.replaceState(null, "", k ? "#stage=" + k : location.pathname + location.search);
+  }
+  var pop = document.createElement("div");
+  pop.className = "pd-pop"; pop.hidden = true; pop.setAttribute("role", "tooltip");
+  document.body.appendChild(pop);
+  function show(b) {
+    var t = document.getElementById("pd-pop-" + b.dataset.stage);
+    if (!t) return;
+    pop.replaceChildren(t.content.cloneNode(true));
+    var r = b.getBoundingClientRect();
+    pop.style.left = (window.scrollX + r.left) + "px";
+    pop.style.top = (window.scrollY + r.bottom + 6) + "px";
+    pop.hidden = false;
+  }
+  function hide() { pop.hidden = true; }
+  boxes.forEach(function (b) {
+    b.addEventListener("click", function () { hide(); open(b.getAttribute("aria-expanded") === "true" ? "" : b.dataset.stage); });
+    b.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); }
+      if (e.key === "Escape") hide();
+    });
+    b.addEventListener("mouseenter", function () { show(b); });
+    b.addEventListener("mouseleave", hide);
+    b.addEventListener("focus", function () { show(b); });
+    b.addEventListener("blur", hide);
+  });
+  var m = /^#stage=([a-z_]+)$/.exec(location.hash);
+  if (m && document.getElementById("pd-list-" + m[1])) open(m[1]);
+})();
 // Reload once a minute while the tab is visible; a hidden tab reloads when it is shown again.
 (function () {
   var due = Date.now() + 60000;
