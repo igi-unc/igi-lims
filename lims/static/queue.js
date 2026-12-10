@@ -128,6 +128,28 @@
       });
     });
   }
+  // Retry a failed run: the next attempt of the same inputs (the worker launches it); the task is then closed.
+  document.querySelectorAll("button.qr").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var rid = btn.getAttribute("data-run"), tid = btn.getAttribute("data-task");
+      btn.disabled = true;
+      post("/runs/" + rid + "/retry", {}).then(function (res) {
+        if (!res.ok) {
+          btn.disabled = false;
+          var box = document.createElement("div");
+          box.className = "flash error";
+          btn.parentNode.appendChild(box);
+          show(box, problems(res));
+          return;
+        }
+        var next = res.body.run_id;
+        post("/tasks/" + tid + "/close", {reason: "retried as " + next}).then(function () {
+          done("Run " + rid + " retried as " + next + "; the worker starts it within a few minutes.");
+        });
+      });
+    });
+  });
+
   wire("form.qb", function (f) { return "/libraries/" + f.getAttribute("data-library") + "/bypass"; },
        function () { return "Library admitted; the bypass and your reason are recorded."; });
   wire("form.qt", function (f) { return "/tasks/" + f.getAttribute("data-task") + "/close"; },

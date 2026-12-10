@@ -92,10 +92,12 @@
 <tr>
   <td><code>{{ t.task_id }}</code></td>
   <td>{{ t.kind|replace('_', ' ') }}</td>
-  <td>{{ t.subject.type }} <code>{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}</td>
+  <td>{{ t.subject.type }} <code>{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}
+    {% if t.run %}<br><span class="small">{{ t.run.workflow }} for {{ t.run.participant }}, attempt {{ t.run.attempt }}, {{ t.run.state }}{% if t.run.detail_code %}: <code>{{ t.run.detail_code }}</code>{% endif %}</span>
+    {% if t.run.message %}<br><span class="small muted wrap">{{ t.run.message[:200] }}</span>{% endif %}{% endif %}</td>
   <td class="small">{{ t.assignees|join(', ') or '—' }}</td>
   <td class="small">{{ t.waiting }}</td>
-  {% if can_act %}<td><form class="qt qinline" data-task="{{ t.task_id }}"><input name="reason" placeholder="what was done (optional)" size="26"> <button type="submit" class="small secondary">Close</button></form></td>{% endif %}
+  {% if can_act %}<td>{% if t.run and t.run.retryable %}<button type="button" class="small qr" data-run="{{ t.subject.id }}" data-task="{{ t.task_id }}">Retry run</button> {% endif %}<form class="qt qinline" data-task="{{ t.task_id }}"><input name="reason" placeholder="what was done (optional)" size="26"> <button type="submit" class="small secondary">Close</button></form></td>{% endif %}
 </tr>
 {% endfor %}
 </tbody></table>

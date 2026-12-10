@@ -286,6 +286,14 @@ def queue(conn, now=None):
     tasks = [A.task_dict(conn, t) for t in conn.execute("SELECT * FROM task WHERE state='open' ORDER BY id")]
     for t in tasks:
         t["waiting"] = duration((now - _parse(t["created"])).total_seconds())
+        if t["subject"]["type"] == "run" and t["kind"] in ("run_failed", "run_stale"):
+            r = conn.execute("SELECT * FROM workflow_run WHERE id=?", (A.parse("r", t["subject"]["id"]),)).fetchone()
+            if r is not None:
+                newest = conn.execute("SELECT max(attempt) AS a FROM workflow_run WHERE idempotency_key=?",
+                                      (r["idempotency_key"],)).fetchone()["a"]
+                t["run"] = {"workflow": r["workflow"], "participant": r["participant_id"], "state": r["state"],
+                            "attempt": r["attempt"], "detail_code": r["detail_code"], "message": r["progress_message"],
+                            "retryable": r["state"] in ("failed", "cancelled") and newest == r["attempt"]}
     return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
             "blocked": blocked, "tasks": tasks,
             "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}

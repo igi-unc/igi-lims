@@ -112,3 +112,31 @@ def test_sample_qc_tab(app, alice, tmp_path):
     assert "86.2" not in alice.get("/qc/?participant=P999").get_data(as_text=True)
     seq = alice.get("/seq-qc/").get_data(as_text=True)
     assert 'aria-current="page">Sequencing QC' in seq and "Sample QC</a>" in seq
+
+
+def test_a_failed_run_can_be_retried_from_the_queue(app, worker, client, tubes):
+    ids = ready_delivery(worker, tubes)
+    login(client, "bob")
+    assert confirm(client, tubes, ids).status_code == 200
+    from lims import automation as A
+    with app.app_context():
+        key = A.idempotency_key("qc", "1.0.0-dev", ids, {})
+    r = worker.post("/api/runs", json={"workflow": "qc", "version": "1.0.0-dev", "runner": "raft", "participant": "P101",
+                                       "input_library_ids": ids, "idempotency_key": key, "params": {}, "bypass_ids": []},
+                    headers=TOKEN)
+    rid = r.get_json()["run_id"]
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "batch_job_id": "igi-r-1", "started": "2026-12-10T12:00:00Z"},
+                 headers=TOKEN)
+    worker.patch(f"/api/runs/{rid}", json={"state": "failed", "ended": "2026-12-10T12:05:00Z", "detail_code": "runner_error",
+                                           "progress": {"tasks_completed": 0, "message": "raft setup failed"}}, headers=TOKEN)
+    t = worker.post("/api/tasks", json={"kind": "run_failed", "subject": {"type": "run", "id": rid},
+                                        "dedupe_key": f"run_failed:{rid}", "assignee_roles": ["subscribers_runs", "admins"]},
+                    headers=TOKEN).get_json()
+    page = client.get("/queue/").get_data(as_text=True)
+    assert f'data-run="{rid}" data-task="{t["task_id"]}">Retry run' in page
+    assert "runner_error" in page and "raft setup failed" in page and "qc for P101, attempt 1, failed" in page
+    # what the button does: retry, then close the task; the retried run is no longer offered
+    r2 = client.post(f"/runs/{rid}/retry", json={})
+    assert r2.status_code == 200 and r2.get_json()["attempt"] == 2
+    page = client.get("/queue/").get_data(as_text=True)
+    assert "Retry run" not in page
