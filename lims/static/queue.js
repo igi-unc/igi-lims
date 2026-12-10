@@ -41,89 +41,63 @@
   }
 
   // ---- delivery confirmation -------------------------------------------------
-  function groupState(fs) {
-    var choice = fs.querySelector(".qd-choice").value;
-    var proposed = fs.getAttribute("data-proposed");
-    var submitted = fs.getAttribute("data-submitted") === "1";
-    // Tube and type are needed for a library with no submission: a new one, or the worker's new proposal.
-    var needsTube = choice === "new" || (choice === "lib:" + proposed && !submitted);
-    return {choice: choice, needsTube: needsTube};
-  }
+  // Each row is one read set (R1 + R2 ...). Its "Belongs to" names a library: one proposed or submitted (lib:ID),
+  // a new one (tube + type entered in the row), or ignore. Rows naming the same library are sent as one library.
+  function chosen(sel) { return sel.options[sel.selectedIndex]; }
 
-  function refreshGroup(fs) {
-    fs.querySelector(".qd-new").hidden = !groupState(fs).needsTube;
-  }
-
-  function relabel(card) {
-    var groups = card.querySelectorAll(".qd-group");
-    groups.forEach(function (fs, i) {
-      fs.setAttribute("data-group", String(i));
-      fs.querySelector("legend").textContent = "Library " + (i + 1);
-    });
-    card.querySelectorAll(".qd-assign").forEach(function (sel) {
-      var keep = sel.value;
-      Array.prototype.slice.call(sel.options).forEach(function (o) { if (o.value !== "ignore") o.remove(); });
-      var ignore = sel.querySelector('option[value="ignore"]');
-      groups.forEach(function (_fs, i) {
-        var o = document.createElement("option");
-        o.value = String(i);
-        o.textContent = "Library " + (i + 1);
-        sel.insertBefore(o, ignore);
-      });
-      sel.value = Array.prototype.some.call(sel.options, function (o) { return o.value === keep; }) ? keep : "ignore";
-    });
+  function refreshRow(tr) {
+    var sel = tr.querySelector(".qd-choice"), opt = chosen(sel);
+    var isNew = sel.value === "new" || opt.getAttribute("data-new") === "1";
+    var box = tr.querySelector(".qd-new");
+    box.hidden = !isNew;
+    if (isNew && opt.getAttribute("data-new") === "1") {      // the worker's guess at a new library: start from it
+      var lims = tr.querySelector(".qd-lims"), type = tr.querySelector(".qd-type");
+      if (!lims.value) lims.value = opt.getAttribute("data-lims") || "";
+      if (!type.value) type.value = opt.getAttribute("data-type") || "";
+    }
+    var part = opt.getAttribute("data-participant");
+    tr.querySelector(".qd-part").textContent =
+      sel.value === "ignore" ? "—" : (sel.value === "new" ? "from the tube" : (part || "—"));
   }
 
   document.querySelectorAll(".qd").forEach(function (card) {
-    card.querySelectorAll(".qd-group").forEach(refreshGroup);
+    card.querySelectorAll("tr.qd-set").forEach(refreshRow);
     card.addEventListener("change", function (e) {
-      if (e.target.classList.contains("qd-choice")) refreshGroup(e.target.closest(".qd-group"));
-    });
-    card.addEventListener("click", function (e) {
-      if (e.target.classList.contains("qd-remove")) {
-        e.target.closest(".qd-group").remove();
-        relabel(card);
-      }
-    });
-    var add = card.querySelector(".qd-add");
-    if (add) add.addEventListener("click", function () {
-      var fs = document.getElementById("qd-new-group").content.firstElementChild.cloneNode(true);
-      card.querySelector(".qd-groups").appendChild(fs);
-      refreshGroup(fs);
-      relabel(card);
+      if (e.target.classList.contains("qd-choice")) refreshRow(e.target.closest("tr"));
     });
 
     var btn = card.querySelector(".qd-confirm");
     if (!btn) return;
     btn.addEventListener("click", function () {
       var box = card.querySelector(".qd-problems");
-      var groups = Array.prototype.slice.call(card.querySelectorAll(".qd-group"));
-      var files = groups.map(function () { return []; });
-      var ignored = [];
-      card.querySelectorAll(".qd-files tbody tr").forEach(function (tr) {
-        var v = tr.querySelector(".qd-assign").value;
-        if (v === "ignore") ignored.push(tr.getAttribute("data-path"));
-        else files[Number(v)].push(tr.getAttribute("data-path"));
-      });
-      var libraries = [], local = [];
-      groups.forEach(function (fs, i) {
-        if (!files[i].length) return;            // a library with no files is left out (its proposal is released)
-        var st = groupState(fs);
-        var lib = {files: files[i]};
-        if (st.choice.indexOf("lib:") === 0) lib.library_id = Number(st.choice.slice(4));
-        if (st.needsTube) {
-          lib.lims_number = fs.querySelector(".qd-lims").value.trim();
-          lib.library_type = fs.querySelector(".qd-type").value;
-          if (!/^[0-9]{1,6}$/.test(lib.lims_number)) local.push("Library " + (i + 1) + ": enter the tube's LIMS number.");
-          else lib.lims_number = ("000000" + lib.lims_number).slice(-6);
-          if (!lib.library_type) local.push("Library " + (i + 1) + ": choose a library type.");
+      var byKey = {}, order = [], ignored = [], local = [];
+      card.querySelectorAll("tr.qd-set").forEach(function (tr, i) {
+        var files = JSON.parse(tr.getAttribute("data-files"));
+        var name = files.map(function (f) { return f.split("/").pop(); }).join(" + ");
+        var sel = tr.querySelector(".qd-choice"), opt = chosen(sel), v = sel.value;
+        if (!v) { local.push(name + ": choose which library it belongs to, or ignore it."); return; }
+        if (v === "ignore") { ignored.push.apply(ignored, files); return; }
+        var isNew = v === "new" || opt.getAttribute("data-new") === "1";
+        var lib = {};
+        if (v.indexOf("lib:") === 0) lib.library_id = Number(v.slice(4));
+        if (isNew) {
+          var lims = tr.querySelector(".qd-lims").value.trim(), type = tr.querySelector(".qd-type").value;
+          if (!/^[0-9]{1,6}$/.test(lims)) local.push(name + ": enter the tube's LIMS number.");
+          else lib.lims_number = ("000000" + lims).slice(-6);
+          if (!type) local.push(name + ": choose a library type.");
+          else lib.library_type = type;
+          var why = tr.querySelector(".qd-why").value.trim();
+          if (why) lib.reason = why;
         }
-        var why = fs.querySelector(".qd-why").value.trim();
-        if (why) lib.reason = why;
-        libraries.push(lib);
+        var key = lib.library_id ? "lib:" + lib.library_id : "new:" + lib.lims_number + "|" + lib.library_type;
+        if (!byKey[key]) { byKey[key] = lib; lib.files = []; order.push(key); }
+        else if (lib.reason && !byKey[key].reason) byKey[key].reason = lib.reason;
+        byKey[key].files.push.apply(byKey[key].files, files);
       });
-      if (!libraries.length) local.push("Assign at least one reads file to a library.");
+      var libraries = order.map(function (k) { return byKey[k]; });
+      if (!libraries.length && !local.length) local.push("Assign at least one read set to a library.");
       if (local.length) { show(box, local); return; }
+      box.hidden = true;
       var id = card.getAttribute("data-delivery");
       btn.disabled = true;
       post("/deliveries/" + id + "/confirm", {libraries: libraries, ignored: ignored}).then(function (res) {

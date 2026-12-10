@@ -2,6 +2,7 @@
 
 Read-only. Built from the automation records (deliveries, libraries, runs, tasks); nothing here changes them.
 """
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import automation as A
@@ -159,49 +160,79 @@ def queue_count(conn):
 GATE_LABELS = {"qc_status": "QC result", "same_person": "identity check"}
 
 
-def _library_option(lib):
-    bits = [lib["output_id"] or f"L{lib['library_id']}", lib["library_type"] or "type not set"]
+READ_MARKS = (re.compile(r"(?<=[._])[RI][123](?=[._])"), re.compile(r"(?<=[._])[12](?=\.f(?:ast)?q)"))
+
+
+def read_set(name):
+    """The name a library's read files share: SQ00012_S1_L001_R1_001.fastq.gz, its R2 and I1 -> SQ00012_S1_L001__001.
+    An explicit R1/R2/I1 marker wins; a bare _1/_2 counts only just before .fastq/.fq."""
+    base = name.rsplit("/", 1)[-1]
+    for mark in READ_MARKS:
+        if mark.search(base):
+            return mark.sub("", base, count=1)
+    return base
+
+
+def _choice(lib, note):
+    bits = [lib["output_id"] or "no output ID yet", lib["library_type"] or "type not set"]
     if lib["lims_number"]:
         bits.append(f"tube {lib['lims_number']}")
-    if lib["participant"]:
-        bits.append(lib["participant"])
-    return " · ".join(bits)
+    return {"value": f"lib:{lib['library_id']}", "label": " · ".join(bits) + f" ({note})"}
 
 
-def _delivery_card(conn, d, now):
+def _delivery_card(conn, d, now, waiting_libs):
+    """One delivery to confirm: its reads files as read sets (R1 + R2 together), each with the worker's guess, and
+    the libraries a set can belong to, grouped by participant (one delivery can hold several participants)."""
     det = A.delivery_detail(conn, d["id"])
-    reads = [f for f in det["files"] if f["is_reads"]]
-    groups = []
-    for lib in det["libraries"]:
-        if lib["state"] != "proposed":
+    libs = {lib["library_id"]: lib for lib in det["libraries"] if lib["state"] == "proposed"}
+    sets = {}
+    for f in det["files"]:
+        if not f["is_reads"]:
             continue
-        submitted = lib["submitted_at"] is not None
-        groups.append({"library_id": lib["library_id"], "label": _library_option(lib), "submitted": submitted,
-                       "lims_number": lib["lims_number"], "library_type": lib["library_type"],
-                       "output_id": lib["output_id"], "participant": lib["participant"]})
+        guess = f["library_id"] if f["library_id"] in libs else None
+        key = (read_set(f["incoming_path"]), guess)
+        st = sets.setdefault(key, {"name": key[0], "files": [], "size": 0, "guess": guess, "ignored": True})
+        st["files"].append({"path": f["incoming_path"], "name": f["incoming_path"].rsplit("/", 1)[-1]})
+        st["size"] += f["size"] or 0
+        st["ignored"] = st["ignored"] and f["ignored"]
+    groups = {}
+    for lib in libs.values():
+        note = "proposed" if lib["submitted_at"] else "proposed, no submission recorded"
+        groups.setdefault(lib["participant"] or "", []).append(_choice(lib, note) | {
+            "new": not lib["submitted_at"], "lims_number": lib["lims_number"] or "", "library_type": lib["library_type"] or ""})
+    for lib in waiting_libs:
+        groups.setdefault(lib["participant"] or "", []).append(_choice(lib, "submitted, waiting for data") | {"new": False})
+    rows = []
+    for st in sets.values():
+        lib = libs.get(st["guess"])
+        st["choice"] = f"lib:{lib['library_id']}" if lib else ("ignore" if st["ignored"] else "")
+        st["participant"] = (lib["participant"] if lib else "") or ""
+        rows.append(st)
+    rows.sort(key=lambda r: (r["participant"] == "", r["participant"], r["name"]))
     since = _parse(d["completed_at"] or d["last_upload_at"])
     return {"delivery_id": det["delivery_id"], "vendor": det["vendor"], "folder": det["folder"],
             "waiting": duration((now - since).total_seconds()) if since else "",
-            "files": [{"path": f["incoming_path"], "name": f["incoming_path"].split("/", 1)[-1], "size": f["size"],
-                       "library_id": f["library_id"], "ignored": f["ignored"]} for f in reads],
-            "other_files": len(det["files"]) - len(reads), "groups": groups}
+            "sets": rows, "reads_files": sum(len(r["files"]) for r in rows),
+            "other_files": len(det["files"]) - sum(len(r["files"]) for r in rows),
+            "participants": sorted({r["participant"] for r in rows if r["participant"]}),
+            "choices": [{"participant": k or "No participant yet", "options": v}
+                        for k, v in sorted(groups.items(), key=lambda kv: (kv[0] == "", kv[0]))]}
 
 
 def queue(conn, now=None):
     now = now or datetime.now(timezone.utc)
     types = A.library_types()
     deliveries, from_vendor = [], []
+    waiting_libs = A.list_libraries(conn, ["submitted"])
     for d in conn.execute("SELECT * FROM delivery WHERE state IN ('awaiting_association','incomplete') ORDER BY id"):
         if d["state"] == "awaiting_association":
-            deliveries.append(_delivery_card(conn, d, now))
+            deliveries.append(_delivery_card(conn, d, now, waiting_libs))
         else:
             since = _parse(d["last_upload_at"])
             n = conn.execute("SELECT count(*) AS n FROM delivery_file WHERE delivery_id=? AND is_reads=1",
                              (d["id"],)).fetchone()["n"]
             from_vendor.append({"delivery_id": A.fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"],
                                 "reads_files": n, "waiting": duration((now - since).total_seconds()) if since else ""})
-    waiting_libs = [{"library_id": lib["library_id"], "label": _library_option(lib)}
-                    for lib in A.list_libraries(conn, ["submitted"])]
     blocked = []
     for row in conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
                             "WHERE l.state='blocked' ORDER BY l.state_changed_at"):
@@ -218,5 +249,5 @@ def queue(conn, now=None):
     for t in tasks:
         t["waiting"] = duration((now - _parse(t["created"])).total_seconds())
     return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
-            "blocked": blocked, "tasks": tasks, "waiting_libraries": waiting_libs,
+            "blocked": blocked, "tasks": tasks,
             "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}

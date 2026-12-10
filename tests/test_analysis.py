@@ -104,7 +104,7 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     assert "Blocked libraries" not in page and 'href="/queue/"' in page
     queue = client.get("/queue/").get_data(as_text=True)
     assert "Blocked libraries" in queue and "QC result (fail)" in queue and f'data-library="{rna}"' in queue
-    assert 'Queue <span class="badge">1</span>' in queue
+    assert 'Queue <span class="badge q-badge">1</span>' in queue
 
 
 def test_stale_and_durations(app, worker, client, tubes):

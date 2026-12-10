@@ -173,15 +173,13 @@ a.tile.pd-link { color:inherit; display:block; }
 a.tile.pd-link:hover { text-decoration:none; border-color:var(--accent); }
 
 /* Queue */
-.qd-groups { display:flex; flex-wrap:wrap; gap:12px; margin:8px 0; }
-.qd-group { border:1px solid var(--line); border-radius:6px; padding:8px 12px; min-width:320px; flex:1 1 360px; }
-.qd-group legend { font-weight:600; padding:0 4px; }
-.qd-group label { display:block; margin:4px 0; }
-.qd-group select.qd-choice { max-width:100%; }
-.qd-new { display:flex; gap:12px; flex-wrap:wrap; }
+.badge.q-badge { background:var(--err); }
+.qd-files td { vertical-align:top; }
+.qd-files select.qd-choice { max-width:520px; }
+.qd-new { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:6px; }
 .qd-new[hidden] { display:none; }
-.qd-reason { font-size:12px; color:var(--muted); }
+.qd-new label { font-size:12px; }
+.qd-reason input { width:260px; }
 form.qinline { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .qd-problems ul, td .flash ul { margin:0; padding-left:18px; }
-.qd-group input.qd-why { width:100%; box-sizing:border-box; }
 form.qb select { width:auto; }

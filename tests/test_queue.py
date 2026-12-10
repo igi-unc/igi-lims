@@ -3,34 +3,87 @@ import io
 import os
 
 from conftest import login, make_root, derive, sid
+from lims.db import get_db
 from test_automation_api import READS, TOKEN, confirm, ready_delivery, tubes, worker  # noqa: F401  (fixtures)
 from test_qc import FX, TUM
 
 
 def test_queue_shows_a_delivery_to_confirm(app, worker, client, tubes):
-    ready_delivery(worker, tubes)
+    ids = ready_delivery(worker, tubes)
     login(client, "bob")
     page = client.get("/queue/").get_data(as_text=True)
     assert 'data-delivery="d-0001"' in page and "Confirm delivery d-0001" in page
     for name in READS:
         assert name in page
     assert "1 other file" in page                                    # report.pdf needs nothing
-    assert page.count('class="qd-group"') == 2 + 1                    # two proposals and the add-library template
-    assert "SQ00012" in page and "(new: no submission recorded)" in page
-    assert 'Queue <span class="badge">1</span>' in page
+    assert page.count('class="qd-set"') == 2                          # R1 + R2 of each library in one row
+    # the worker's guess, under its participant; with no submission recorded, its tube and type prefill the row
+    assert f'value="lib:{ids[0]}" data-participant="P101" data-new="1" data-lims="{tubes["DNA"]}" data-type="ad-wes-tumor" selected' in page
+    assert '<optgroup label="P101">' in page and "proposed, no submission recorded" in page
+    assert 'Queue <span class="badge q-badge">1</span>' in page
     assert "queue.js" in page
 
     q = client.get("/queue/data.json").get_json()
     [d] = q["deliveries"]
-    assert [g["output_id"] for g in d["groups"]] == ["SQ00012", None]
-    assert {f["name"] for f in d["files"]} == set(READS) and d["other_files"] == 1
+    assert [[f["name"] for f in st["files"]] for st in d["sets"]] == [READS[:2], READS[2:]]
+    assert [st["choice"] for st in d["sets"]] == [f"lib:{ids[0]}", f"lib:{ids[1]}"]
+    assert d["participants"] == ["P101"] and d["other_files"] == 1 and d["reads_files"] == 4
+    new = [o for g in d["choices"] for o in g["options"] if o.get("new")]
+    assert [o["value"] for o in new] == [f"lib:{ids[0]}", f"lib:{ids[1]}"]   # no submission recorded: tube + type needed
     assert q["count"] == 1 and "ad-wes-tumor" in q["library_types"]
 
     # the page's confirm posts this; afterwards the queue is empty
-    ids = [g["library_id"] for g in d["groups"]]
     assert confirm(client, tubes, ids).status_code == 200
     assert client.get("/queue/data.json").get_json()["count"] == 0
     assert "Nothing is waiting." in client.get("/queue/").get_data(as_text=True)
+
+
+def test_read_sets():
+    from lims.dashboard import read_set
+    assert read_set("d/SQ00012_S1_L001_R1_001.fastq.gz") == read_set("d/SQ00012_S1_L001_R2_001.fastq.gz") \
+        == read_set("d/SQ00012_S1_L001_I1_001.fastq.gz")
+    assert read_set("d/sample_1_R1.fastq.gz") == read_set("d/sample_1_R2.fastq.gz") != read_set("d/sample_2_R1.fastq.gz")
+    assert read_set("d/s_1.fq.gz") == read_set("d/s_2.fq.gz")
+    assert read_set("d/movie.hifi_reads.bam") == "movie.hifi_reads.bam"
+
+
+def test_a_delivery_for_two_participants(app, worker, client, tubes, alice):
+    """Choices are grouped by participant; waiting libraries of every participant are offered."""
+    from conftest import new_collection, add_tubes
+    with app.app_context():
+        conn = get_db()
+        conn.execute("INSERT INTO participant(participant_id, cohort_code, unc_number, site_code) VALUES ('P102','MP','317','UNC')")
+        conn.commit()
+    cid = new_collection(alice, participant_id="P102")
+    assert isinstance(cid, int), cid
+    add_tubes(alice, cid)
+    derive(alice, _tube(app, "P102", "CPU"), fraction="TUM", material="RNA")
+    rna2 = _tube(app, "P102", "RNA", serial=True)
+    login(client, "bob")
+    r = client.post("/submissions", json={"facility": "HTSF", "libraries": [{"lims_number": rna2, "library_type": "ar-rna-tumor"}]})
+    assert r.status_code == 200, r.get_json()
+    ids = ready_delivery(worker, tubes)
+    q = client.get("/queue/data.json").get_json()
+    [d] = q["deliveries"]
+    assert [g["participant"] for g in d["choices"]] == ["P101", "P102", "No participant yet"]
+    p102 = d["choices"][1]["options"]
+    assert len(p102) == 1 and "submitted, waiting for data" in p102[0]["label"]
+    page = client.get("/queue/").get_data(as_text=True)
+    assert '<optgroup label="P102">' in page
+
+    # the unsubmitted proposal's files go to P102's waiting library instead
+    body = {"libraries": [
+        {"library_id": ids[0], "files": [f"batch-1/{READS[0]}", f"batch-1/{READS[1]}"]},
+        {"library_id": int(p102[0]["value"][4:]), "files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"]}]}
+    r = client.post("/deliveries/d-0001/confirm", json=body)
+    assert r.status_code == 200, r.get_json()
+
+
+def _tube(app, participant, material, serial=False):
+    with app.app_context():
+        r = get_db().execute("SELECT sample_id, serial FROM sample WHERE participant_id=? AND material_code=? "
+                             "ORDER BY serial LIMIT 1", (participant, material)).fetchone()
+    return f"{r['serial']:06d}" if serial else r["sample_id"]
 
 
 def test_viewers_see_the_queue_without_actions(app, worker, client, tubes):

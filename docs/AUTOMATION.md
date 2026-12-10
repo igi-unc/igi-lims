@@ -73,11 +73,13 @@ login).
 person-only actions, which post to the session routes above:
 
 * **Deliveries to confirm.** One card per delivery whose files all arrived and matched their
-  checksums. The worker's proposed libraries are filled in; each can be swapped for a submitted
-  library still waiting for data, or for a library with no submission (enter its tube and type).
-  Each reads file is assigned to a library or ignored. Confirm posts
+  checksums, with one row per read set (R1, R2 and index reads of one library together). Each row's
+  **Belongs to** starts at the worker's guess and offers every library the files could be, grouped
+  by participant (a delivery can cover several): the delivery's proposals, submitted libraries
+  still waiting for data, a new library (tube, type and, if the tube does not suit the type, a
+  reason), or ignore. Rows naming the same library are sent as one. Confirm posts
   `{libraries: [{library_id?, lims_number?, library_type?, reason?, files}], ignored}` to
-  `/deliveries/<id>/confirm`; a library left with no files is not sent, which releases that proposal.
+  `/deliveries/<id>/confirm`; a proposal no row names is not sent, which releases it.
 * **Blocked libraries**, with the gate that failed. Admit posts the gate and a reason to
   `/libraries/<id>/bypass`; the recorded result is kept.
 * **Open tasks.** Close, with an optional note.
