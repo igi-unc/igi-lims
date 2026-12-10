@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block title %}Processing{% endblock %}
+{% macro lib(x) -%}
+{%- if x.lims_number -%}<a class="pl st-{{ x.state }}" href="{{ url_for('main.go', q=x.lims_number) }}" title="{{ x.library_type or 'type not set' }} · {{ x.state|replace('_', ' ') }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</a>
+{%- else -%}<span class="pl st-{{ x.state }}" title="{{ x.library_type or 'type not set' }} · {{ x.state|replace('_', ' ') }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</span>{%- endif -%}
+{%- endmacro %}
+{% macro run_state(r) -%}
+<span class="pl st-{{ r.state }}">{{ r.state }}{% if r.percent is not none and r.state == 'running' %} {{ r.percent }}%{% endif %}</span>
+{%- endmacro %}
+{% block content %}
+<div class="card pd">
+<div class="pd-head">
+  <h1>Processing</h1>
+  <span class="muted small">Updated <time datetime="{{ d.generated }}">{{ d.generated[11:16] }} UTC</time> · refreshes every minute</span>
+</div>
+{% if d.automation.paused %}<div class="flash warn">Automation is paused: nothing new is launched until an admin resumes it. Runs already going carry on.</div>{% endif %}
+
+<div class="tiles">
+  <div class="tile"><div class="n">{{ d.totals.running }}</div><div class="muted small">running</div></div>
+  <div class="tile"><div class="n">{{ d.totals.queued }}</div><div class="muted small">queued{% if d.automation.max_concurrent_runs %} (at most {{ d.automation.max_concurrent_runs }} run at once){% endif %}</div></div>
+  <div class="tile{% if d.totals.needs_person %} pd-attn{% endif %}"><div class="n">{{ d.totals.needs_person }}</div><div class="muted small">waiting on a person</div></div>
+  <div class="tile"><div class="n">{{ d.totals.succeeded_7d }}</div><div class="muted small">succeeded, last 7 days</div></div>
+  <div class="tile{% if d.totals.failed_7d %} pd-bad{% endif %}"><div class="n">{{ d.totals.failed_7d }}</div><div class="muted small">failed, last 7 days</div></div>
+</div>
+
+<h2>Libraries by stage</h2>
+<ol class="pd-flow">
+  {% for s in d.stages %}<li class="st-{{ s.state }}" title="{{ s.help }}"><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></li>{% endfor %}
+</ol>
+<p class="muted small">Submitted → data in → confirmed by a person → QC → eligible for analysis, or blocked until a person decides. Hover a stage for what it means.</p>
+</div>
+
+<div class="card">
+<h2>Runs in progress</h2>
+{% if d.active %}
+<table class="compact pd-runs">
+<thead><tr><th>Run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>State</th><th>Progress</th><th>Time</th></tr></thead>
+<tbody>
+{% for r in d.active %}
+<tr>
+  <td><code>{{ r.run_id }}</code>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
+  <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td>
+  <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
+  <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
+  <td>{{ run_state(r) }}{% if r.cancel_requested %} <span class="tag warn">cancel requested</span>{% endif %}{% if r.flagged %} <span class="tag warn" title="an input library was withdrawn or blocked after launch">flagged</span>{% endif %}</td>
+  <td class="pd-prog">
+    {% if r.state == 'queued' %}<span class="muted small">waiting to start</span>
+    {% elif r.progress %}
+      {% if r.percent is not none %}<div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ r.percent }}"><span style="width:{{ r.percent }}%"></span></div>{% endif %}
+      <span class="small">{{ r.progress.tasks_completed }}{% if r.progress.tasks_total %} of {{ r.progress.tasks_total }}{% endif %} tasks{% if r.progress.tasks_cached %} ({{ r.progress.tasks_cached }} reused){% endif %}</span>
+      {% if r.progress.message %}<div class="muted small">{{ r.progress.message }}</div>{% endif %}
+    {% else %}<span class="muted small">no progress reported yet</span>{% endif %}
+    {% if r.stale %}<div class="small pd-stale">no update for {{ r.stale }}</div>{% endif %}
+  </td>
+  <td class="small">{% if r.state == 'queued' %}queued {{ r.waiting }}{% else %}running {{ r.elapsed }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% else %}<p class="muted">No runs are queued or running.</p>{% endif %}
+</div>
+
+<div class="card">
+<h2>Waiting on a person</h2>
+{% if not (d.deliveries or d.blocked or d.tasks) %}<p class="muted">Nothing is waiting.</p>{% endif %}
+{% set to_confirm = d.deliveries|selectattr('state', 'equalto', 'awaiting_association')|list %}
+{% set from_vendor = d.deliveries|selectattr('state', 'equalto', 'incomplete')|list %}
+{% if to_confirm %}
+<h3>Deliveries to confirm</h3>
+<table class="compact"><thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Reads files</th><th>Waiting</th></tr></thead><tbody>
+{% for x in to_confirm %}<tr><td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td><td class="num">{{ x.reads_files }}</td><td class="small">{{ x.waiting }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% if d.blocked %}
+<h3>Blocked libraries</h3>
+<table class="compact"><thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th></tr></thead><tbody>
+{% for x in d.blocked %}<tr><td>{{ lib(x) }}</td><td>{% if x.participant %}<a href="{{ url_for('participants.detail', participant_id=x.participant) }}">{{ x.participant }}</a>{% endif %}</td><td>{{ x.why }}</td><td class="small">{{ x.waiting }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% if d.tasks %}
+<h3>Open tasks</h3>
+<table class="compact"><thead><tr><th>Task</th><th>Kind</th><th>About</th><th>Assigned to</th><th>Open for</th></tr></thead><tbody>
+{% for t in d.tasks %}<tr><td><code>{{ t.task_id }}</code></td><td>{{ t.kind|replace('_', ' ') }}</td><td>{{ t.subject.type }} <code>{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}</td><td class="small">{{ t.assignees|join(', ') or '—' }}</td><td class="small">{{ t.waiting }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% if from_vendor %}
+<h3>Waiting on the vendor</h3>
+<p class="muted small">Uploads that stopped before every listed file arrived. Nothing to do unless the vendor has finished.</p>
+<table class="compact"><thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Reads files</th><th>Last upload</th></tr></thead><tbody>
+{% for x in from_vendor %}<tr><td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td><td class="num">{{ x.reads_files }}</td><td class="small">{{ x.waiting }} ago</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+</div>
+
+<div class="card">
+<h2>By participant</h2>
+{% if d.participants %}
+<table class="compact pd-parts">
+<thead><tr><th>Participant</th><th>Libraries</th>{% for w in d.workflows %}<th>{{ w }}</th>{% endfor %}</tr></thead>
+<tbody>
+{% for p in d.participants %}
+<tr>
+  <td><a href="{{ url_for('participants.detail', participant_id=p.participant) }}">{{ p.participant }}</a></td>
+  <td>
+    <div class="pd-counts">{% for k, label, n in p.stage_counts if n %}<span class="pl st-{{ k }}">{{ n }} {{ label|lower }}</span> {% endfor %}</div>
+    <details><summary class="small muted">{{ p.libraries|length }} librar{{ 'y' if p.libraries|length == 1 else 'ies' }}</summary>{% for x in p.libraries %}{{ lib(x) }} {% endfor %}</details>
+  </td>
+  {% for w in d.workflows %}<td>{% set r = p.runs.get(w) %}{% if r %}{{ run_state(r) }} <code class="small muted">{{ r.run_id }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>{% endfor %}
+</tr>
+{% endfor %}
+</tbody></table>
+<p class="muted small">Each workflow column shows that participant's latest run.</p>
+{% else %}<p class="muted">No libraries yet. They appear here once a sequencing submission is recorded or data arrives.</p>{% endif %}
+</div>
+
+<div class="card">
+<h2>Finished in the last {{ d.recent_days }} days</h2>
+{% if d.recent %}
+<table class="compact">
+<thead><tr><th>Run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>Result</th><th>Took</th><th>Ended</th></tr></thead>
+<tbody>
+{% for r in d.recent %}
+<tr>
+  <td><code>{{ r.run_id }}</code>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
+  <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span></td>
+  <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
+  <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
+  <td>{{ run_state(r) }}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}</td>
+  <td class="small">{{ r.elapsed }}</td>
+  <td class="small"><time datetime="{{ r.ended }}">{{ (r.ended or '')[:16]|replace('T', ' ') }}</time></td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% else %}<p class="muted">No runs finished recently.</p>{% endif %}
+</div>
+<script>
+// Reload once a minute while the tab is visible; a hidden tab reloads when it is shown again.
+(function () {
+  var due = Date.now() + 60000;
+  setInterval(function () { if (!document.hidden && Date.now() >= due) location.reload(); }, 5000);
+})();
+</script>
+{% endblock %}

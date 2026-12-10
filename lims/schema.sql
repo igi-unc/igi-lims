@@ -439,6 +439,12 @@ CREATE TABLE IF NOT EXISTS workflow_run (
     created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     started           TEXT,
     ended             TEXT,
+    -- the runner's last reported progress (run_status detail), for the LIMS pages only; never audited or sent to Slack
+    progress_completed INTEGER,
+    progress_total     INTEGER,
+    progress_cached    INTEGER,
+    progress_message   TEXT,
+    progress_updated   TEXT,
     UNIQUE (idempotency_key, attempt)
 );
 CREATE INDEX IF NOT EXISTS idx_run_participant ON workflow_run(participant_id, workflow);

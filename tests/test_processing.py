@@ -1,0 +1,113 @@
+"""Processing dashboard (WP3) and run progress on PATCH /api/runs/<id>."""
+from datetime import datetime, timezone
+
+from conftest import login
+from lims import automation as A
+from lims import dashboard
+from lims.db import get_db
+from test_automation_api import TOKEN, confirmed, post_qc, tubes, worker  # noqa: F401  (fixtures)
+
+
+def test_empty_dashboard_for_every_role(app, client):
+    login(client, "vic")                                    # viewers see it too
+    r = client.get("/processing/")
+    assert r.status_code == 200
+    page = r.get_data(as_text=True)
+    assert "No runs are queued or running." in page and "Nothing is waiting." in page
+    assert 'href="/processing/"' in page                    # in the nav bar
+    assert client.get("/processing/data.json").get_json()["totals"]["running"] == 0
+
+
+def test_dashboard_needs_a_login(app):
+    r = app.test_client().get("/processing/")
+    assert r.status_code in (302, 401)
+
+
+def _qc_run(worker, ids):
+    body = {"workflow": "qc", "version": "1.0.0-dev", "runner": "raft", "participant": "P101", "input_library_ids": ids,
+            "idempotency_key": A.idempotency_key("qc", "1.0.0-dev", ids, {}), "params": {}, "bypass_ids": []}
+    r = worker.post("/api/runs", json=body, headers=TOKEN)
+    assert r.status_code == 201
+    return r.get_json()["run_id"]
+
+
+def _audits(app, rid):
+    with app.app_context():
+        return get_db().execute("SELECT count(*) FROM audit_log WHERE table_name='workflow_run' AND record_id=?",
+                                (rid,)).fetchone()[0]
+
+
+def test_progress_rules(app, worker, client, tubes):
+    L = confirmed(worker, client, tubes)
+    rid = _qc_run(worker, sorted(L.values()))
+    prog = {"tasks_completed": 3, "tasks_total": 10, "message": "fastp done; aligning"}
+    assert worker.patch(f"/api/runs/{rid}", json={"progress": prog}, headers=TOKEN).status_code == 409    # still queued
+    assert worker.patch(f"/api/runs/{rid}", json={"progress": {"tasks_total": 3}}, headers=TOKEN).status_code == 400
+    assert worker.patch(f"/api/runs/{rid}", json={"progress": {"tasks_completed": -1}}, headers=TOKEN).status_code == 400
+    assert worker.patch(f"/api/runs/{rid}", json={"progress": {"tasks_completed": 1, "message": "x" * 501}},
+                        headers=TOKEN).status_code == 400
+    r = worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-10T12:00:00Z",
+                                               "progress": {"tasks_completed": 0}}, headers=TOKEN)
+    assert r.status_code == 200 and r.get_json()["progress"]["tasks_total"] is None
+    before = _audits(app, rid)
+    r = worker.patch(f"/api/runs/{rid}", json={"progress": prog}, headers=TOKEN)
+    assert r.status_code == 200
+    p = r.get_json()["progress"]
+    assert (p["tasks_completed"], p["tasks_total"], p["tasks_cached"], p["message"]) == (3, 10, 0, "fastp done; aligning")
+    assert p["updated"].endswith("Z")
+    assert _audits(app, rid) == before                     # progress alone is not an audited change
+    final = {"state": "succeeded", "ended": "2026-12-10T12:30:00Z", "progress": {"tasks_completed": 10, "tasks_total": 10}}
+    assert worker.patch(f"/api/runs/{rid}", json=final, headers=TOKEN).status_code == 200
+    assert _audits(app, rid) == before + 1
+    assert worker.patch(f"/api/runs/{rid}", json=final, headers=TOKEN).status_code == 200            # a repeat is fine
+    assert worker.patch(f"/api/runs/{rid}", json={"progress": {"tasks_completed": 11}}, headers=TOKEN).status_code == 409
+
+
+def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
+    L = confirmed(worker, client, tubes)
+    wes, rna = L["ad-wes-tumor"], L["ar-rna-tumor"]
+    d = client.get("/processing/data.json").get_json()
+    assert {s["state"]: s["n"] for s in d["stages"]}["confirmed"] == 2
+    rid = _qc_run(worker, sorted([wes, rna]))
+    for lid in (wes, rna):
+        worker.patch(f"/api/libraries/{lid}", json={"state": "qc_running", "run_id": rid}, headers=TOKEN)
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-10T12:00:00Z",
+                                           "progress": {"tasks_completed": 3, "tasks_total": 12, "tasks_cached": 1,
+                                                        "message": "STAR alignment"}}, headers=TOKEN)
+    d = client.get("/processing/data.json").get_json()
+    assert d["totals"]["running"] == 1 and d["active"][0]["percent"] == 25
+    assert "SQ00012" in [x["label"] for x in d["active"][0]["inputs"]]
+    page = client.get("/processing/").get_data(as_text=True)
+    assert "3 of 12 tasks" in page and "(1 reused)" in page and "STAR alignment" in page and 'aria-valuenow="25"' in page
+    assert d["participants"][0]["participant"] == "P101" and d["participants"][0]["runs"]["qc"]["state"] == "running"
+
+    # QC finishes: one library passes, one fails and is blocked; the blocked one waits on a person
+    with app.app_context():
+        nums = {lib["library_id"]: lib["lims_number"] for lib in A.participant_libraries(get_db(), "P101")["libraries"]}
+    post_qc(worker, nums[wes], wes, "pass", "PASS", run=rid)
+    post_qc(worker, nums[rna], rna, "fail", "PASS", run=rid)
+    worker.patch(f"/api/libraries/{wes}", json={"state": "eligible", "reason_code": "qc_pass"}, headers=TOKEN)
+    worker.patch(f"/api/libraries/{rna}", json={"state": "blocked", "reason_code": "qc_fail"}, headers=TOKEN)
+    worker.patch(f"/api/runs/{rid}", json={"state": "succeeded", "ended": "2099-01-01T00:00:00Z"}, headers=TOKEN)
+    d = client.get("/processing/data.json").get_json()
+    assert d["totals"]["running"] == 0 and d["recent"][0]["run_id"] == rid and d["recent"][0]["state"] == "succeeded"
+    assert [b["library_id"] for b in d["blocked"]] == [rna] and d["blocked"][0]["why"] == "QC fail"
+    assert d["totals"]["needs_person"] == 1
+    stages = {s["state"]: s["n"] for s in d["stages"]}
+    assert (stages["eligible"], stages["blocked"], stages["confirmed"]) == (1, 1, 0)
+    page = client.get("/processing/").get_data(as_text=True)
+    assert "Blocked libraries" in page and "QC fail" in page
+
+
+def test_stale_and_durations(app, worker, client, tubes):
+    assert dashboard.duration(59) == "0 min" and dashboard.duration(3 * 3600 + 60) == "3 h 1 min"
+    assert dashboard.duration(2 * 86400) == "2 d" and dashboard.duration(None) == ""
+    L = confirmed(worker, client, tubes)
+    rid = _qc_run(worker, sorted(L.values()))
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-10T12:00:00Z"}, headers=TOKEN)
+    with app.app_context():
+        d = dashboard.build(get_db(), now=datetime(2026, 12, 10, 13, 0, tzinfo=timezone.utc))
+    assert d["active"][0]["stale"] == "1 h" and d["active"][0]["elapsed"] == "1 h"
+    with app.app_context():
+        d = dashboard.build(get_db(), now=datetime(2026, 12, 10, 12, 10, tzinfo=timezone.utc))
+    assert d["active"][0]["stale"] is None

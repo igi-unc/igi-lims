@@ -133,3 +133,33 @@ tr.flag td:first-child { border-left: 3px solid var(--warn); }
 select.rg-filled { outline:3px solid #86b6ef; outline-offset:1px; transition:outline-color .3s; }
 .rg-tests { display:flex; flex-wrap:wrap; gap:18px; }
 .rg-tests figure { margin:0; max-width:240px; }
+
+/* Processing dashboard */
+.pd .small, .pd-runs .small, td.small, span.small, div.small { font-size:12px; }
+.pd-head { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
+.tile.pd-attn { border-color:#f0d48a; background:#fffbeb; }
+.tile.pd-bad { border-color:#f3b8b8; background:#fdf2f2; }
+.pl { display:inline-block; padding:0 7px; border-radius:10px; font-size:12px; line-height:18px; margin:1px 0; white-space:nowrap;
+      background:#e5e7eb; color:#374151; text-decoration:none; border:1px solid transparent; }
+a.pl:hover { text-decoration:none; border-color:currentColor; }
+.pl-tag { opacity:.75; }
+/* library stages and run states: colour plus the word, never colour alone */
+.st-submitted, .st-queued, .st-cancelled, .st-withdrawn { background:#eef0f3; color:#374151; }
+.st-proposed { background:#ede9fe; color:#5b21b6; }
+.st-confirmed { background:#e0f2fe; color:#075985; }
+.st-qc_running, .st-running { background:#dbeafe; color:#1e40af; }
+.st-eligible, .st-succeeded { background:#dcfce7; color:#166534; }
+.st-blocked, .st-failed { background:#fee2e2; color:#991b1b; }
+.pd-flow { display:flex; flex-wrap:wrap; gap:0; list-style:none; padding:0; margin:6px 0 4px; }
+.pd-flow li { position:relative; padding:8px 18px 8px 22px; margin-right:6px; min-width:110px; border-radius:6px;
+              clip-path:polygon(0 0, calc(100% - 12px) 0, 100% 50%, calc(100% - 12px) 100%, 0 100%, 12px 50%); }
+.pd-flow li:first-child { clip-path:polygon(0 0, calc(100% - 12px) 0, 100% 50%, calc(100% - 12px) 100%, 0 100%); padding-left:14px; }
+.pd-flow .n { font-size:20px; font-weight:700; margin-right:4px; }
+.pd-flow .k { font-size:13px; }
+.pd-prog { min-width:200px; }
+.bar { height:8px; background:#eef0f3; border-radius:4px; overflow:hidden; margin:3px 0; max-width:240px; }
+.bar span { display:block; height:100%; background:var(--accent); }
+.pd-stale { color:var(--warn); }
+.pd-counts { margin-bottom:2px; }
+.pd-parts details summary { cursor:pointer; }
+.card table.compact td > code:first-child, .card table.compact td.small { white-space:nowrap; }

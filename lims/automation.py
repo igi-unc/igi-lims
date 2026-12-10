@@ -676,7 +676,14 @@ def run_dict(conn, r):
             "batch_job_id": r["batch_job_id"], "workflows_uri": r["workflows_uri"], "results_uri": r["results_uri"],
             "supersedes": fmt("r", r["supersedes"]), "bypass_ids": json.loads(r["bypass_ids_json"]),
             "cancel_requested": bool(r["cancel_requested"]), "flagged": bool(r["flagged"]), "created_at": r["created_at"],
-            "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"]}
+            "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"], "progress": run_progress(r)}
+
+
+def run_progress(r):
+    if r["progress_updated"] is None:
+        return None
+    return {"tasks_completed": r["progress_completed"], "tasks_total": r["progress_total"],
+            "tasks_cached": r["progress_cached"] or 0, "message": r["progress_message"], "updated": r["progress_updated"]}
 
 
 def _input_states(workflow):
@@ -768,11 +775,34 @@ def create_run(conn, body):
     return run_dict(conn, _run_row(conn, rid))
 
 
+def _progress(value, problems):
+    """Validate a progress object (contract RunProgressPatch) into column values."""
+    if not isinstance(value, dict) or set(value) - {"tasks_completed", "tasks_total", "tasks_cached", "message"} \
+            or "tasks_completed" not in value:
+        problems.append("progress needs tasks_completed and may carry tasks_total, tasks_cached and message")
+        return {}
+    out = {}
+    for k, col in (("tasks_completed", "progress_completed"), ("tasks_total", "progress_total"),
+                   ("tasks_cached", "progress_cached")):
+        v = value.get(k, 0 if k == "tasks_cached" else None)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+            problems.append(f"progress.{k} must be a whole number, 0 or more")
+        out[col] = v
+    msg = value.get("message")
+    if msg is not None and (not isinstance(msg, str) or len(msg) > 500):
+        problems.append("progress.message must be text of at most 500 characters")
+    out["progress_message"] = msg.strip() or None if isinstance(msg, str) else None
+    return out
+
+
 def update_run(conn, run_id, body):
-    allowed = {"state", "batch_job_id", "workflows_uri", "results_uri", "started", "ended", "detail_code"}
+    """The worker's update. Progress (the runner's task count and message) is kept on the run for the LIMS pages; it is
+    not an audited change, so a progress-only update writes no audit row."""
+    allowed = {"state", "batch_job_id", "workflows_uri", "results_uri", "started", "ended", "detail_code", "progress"}
     if not isinstance(body, dict) or not body or set(body) - allowed:
         raise Invalid("body may carry " + ", ".join(sorted(allowed)) + " (at least one)")
     problems, vals = [], {}
+    progress = _progress(body["progress"], problems) if "progress" in body else None
     if "state" in body and body["state"] not in RUN_STATES:
         problems.append("state must be a run state")
     if "batch_job_id" in body and not (isinstance(body["batch_job_id"], str) and 0 < len(body["batch_job_id"]) <= 128):
@@ -792,9 +822,12 @@ def update_run(conn, run_id, body):
     changes = {k: body[k] for k in ("batch_job_id", "workflows_uri", "results_uri", "detail_code") if k in body}
     changes.update(vals)
     if cur in FINAL_RUN_STATES:
-        if new == cur and all(r[k] == v for k, v in changes.items()):
-            return run_dict(conn, r)
+        if new == cur and all(r[k] == v for k, v in changes.items()) and \
+                (progress is None or all(r[k] == v for k, v in progress.items())):
+            return run_dict(conn, r)          # a repeated final update
         raise Conflict(f"the run is {cur}; final states never change")
+    if progress is not None and not (new == "running" or (cur == "running" and new in ("succeeded", "failed"))):
+        raise Conflict("progress is reported while the run is running, or with its move to succeeded or failed")
     if new != cur:
         if new == "cancelled":
             if not r["cancel_requested"]:
@@ -808,10 +841,16 @@ def update_run(conn, run_id, body):
     if "batch_job_id" in changes and changes["batch_job_id"] != r["batch_job_id"] and not (
             cur == "queued" or (cur, new) == ("queued", "running")):
         raise Conflict("batch_job_id is set at launch")
+    audited = changes and any(r[k] != v for k, v in changes.items()) or new != cur
     changes["state"] = new
-    sets = ", ".join(f"{k}=?" for k in changes)
-    conn.execute(f"UPDATE workflow_run SET {sets} WHERE id=?", tuple(changes.values()) + (r["id"],))
-    _audit(conn, "workflow_run", fmt("r", r["id"]), "update", WORKER, before={k: r[k] for k in changes}, after=changes)
+    if progress is not None:
+        conn.execute("UPDATE workflow_run SET progress_completed=?, progress_total=?, progress_cached=?, progress_message=?, "
+                     "progress_updated=? WHERE id=?", (progress["progress_completed"], progress["progress_total"],
+                                                       progress["progress_cached"], progress["progress_message"], now(), r["id"]))
+    if audited or progress is None:
+        sets = ", ".join(f"{k}=?" for k in changes)
+        conn.execute(f"UPDATE workflow_run SET {sets} WHERE id=?", tuple(changes.values()) + (r["id"],))
+        _audit(conn, "workflow_run", fmt("r", r["id"]), "update", WORKER, before={k: r[k] for k in changes}, after=changes)
     return run_dict(conn, _run_row(conn, r["id"]))
 
 

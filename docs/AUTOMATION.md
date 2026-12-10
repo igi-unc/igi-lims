@@ -51,4 +51,18 @@ fields and answer in JSON:
 | `POST /automation/pause`, `/resume`, `/limits` | admin | Stop or restart automatic launches; override the run limit. |
 | `POST /tasks/<t-id>/close` | user, admin | Close a task that has been dealt with. |
 
-Every change writes an audit-log row naming the worker or the person.
+Every change writes an audit-log row naming the worker or the person. The one exception is run progress:
+`PATCH /api/runs/<r-id>` may carry `progress: {tasks_completed, tasks_total?, tasks_cached?, message?}`
+(the runner's `run_status` detail) while the run is running or with its move to succeeded or failed.
+The LIMS keeps the latest one, stamps when it arrived and shows it on the processing dashboard; a
+progress-only update writes no audit row, and the message never reaches Slack.
+
+## Processing dashboard
+
+**Processing** (menu, every role) shows where things are: counts of running, queued and waiting
+work; libraries by stage (submitted, data in, confirmed, in QC, eligible, blocked); runs in
+progress with their inputs, task progress, last message and time running (flagged when no progress
+has arrived for 30 minutes); what is waiting on a person (deliveries to confirm, blocked libraries
+and why, open tasks; uploads still waiting on the vendor are listed separately); each participant's
+libraries by stage and latest run per workflow; and runs finished in the last 14 days. It reloads
+every minute while the tab is visible. The same data is at `/processing/data.json` (session login).

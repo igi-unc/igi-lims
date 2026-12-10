@@ -21,9 +21,9 @@ def create_app(test_config=None):
     app.register_blueprint(auth.bp)
 
     from .views import main, samples, participants, admin, api, qcimport, demo, collections, printing, seqqc, reagents, \
-        automation, automation_api
+        automation, automation_api, processing
     for m in (main, samples, participants, admin, api, qcimport, demo, collections, printing, seqqc, reagents, automation,
-              automation_api):
+              automation_api, processing):
         app.register_blueprint(m.bp)
 
     @app.template_filter("yymmmdd")
