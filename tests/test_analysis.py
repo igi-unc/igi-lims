@@ -84,12 +84,15 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     for lid in (wes, rna):
         worker.patch(f"/api/libraries/{lid}", json={"state": "qc_running", "run_id": rid}, headers=TOKEN)
     worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-10T12:00:00Z",
+                                           "results_uri": f"gs://example-igi-results/P101/qc/{rid}/",
                                            "progress": {"tasks_completed": 3, "tasks_total": 12, "tasks_cached": 1,
                                                         "message": "STAR alignment"}}, headers=TOKEN)
     d = client.get("/analysis/data.json").get_json()
     assert d["totals"]["running"] == 1 and d["active"][0]["percent"] == 25
     assert "SQ00012" in [x["label"] for x in d["active"][0]["inputs"]]
     page = client.get("/analysis/").get_data(as_text=True)
+    assert d["active"][0]["logs_url"] == f"https://console.cloud.google.com/storage/browser/example-igi-results/P101/qc/{rid}/_run/logs/"
+    assert f'href="{d["active"][0]["logs_url"]}"' in page
     assert "3 of 12 tasks" in page and "(1 reused)" in page and "STAR alignment" in page and 'aria-valuenow="25"' in page
     assert d["participants"][0]["participant"] == "P101" and d["participants"][0]["runs"]["qc"]["state"] == "running"
 
@@ -154,3 +157,10 @@ def test_stale_and_durations(app, worker, client, tubes):
     with app.app_context():
         d = dashboard.build(get_db(), now=datetime(2026, 12, 10, 12, 10, tzinfo=timezone.utc))
     assert d["active"][0]["stale"] is None
+
+
+def test_logs_url():
+    from lims.dashboard import logs_url
+    assert logs_url("gs://example-igi-results/P1/qc/r-000001/") == "https://console.cloud.google.com/storage/browser/example-igi-results/P1/qc/r-000001/_run/logs/"
+    assert logs_url("gs://example-igi-results/") == "https://console.cloud.google.com/storage/browser/example-igi-results/_run/logs/"
+    assert logs_url(None) is None and logs_url("s3://b/x/") is None

@@ -7,6 +7,9 @@
 {% macro run_state(r) -%}
 <span class="pl st-{{ r.state }}">{{ r.state }}{% if r.percent is not none and r.state == 'running' %} {{ r.percent }}%{% endif %}</span>
 {%- endmacro %}
+{% macro logs_link(r) -%}
+<a href="{{ r.logs_url }}" target="_blank" rel="noopener" title="RAFT and Nextflow logs for {{ r.run_id }} (saved every 10 minutes while it runs)">logs</a>
+{%- endmacro %}
 {% block content %}
 <div class="card pd">
 <div class="pd-head">
@@ -77,7 +80,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
     {% else %}<span class="muted small">no progress reported yet</span>{% endif %}
     {% if r.stale %}<div class="small pd-stale">no update for {{ r.stale }}</div>{% endif %}
   </td>
-  <td class="small">{% if r.state == 'queued' %}queued {{ r.waiting }}{% else %}running {{ r.elapsed }}{% endif %}</td>
+  <td class="small">{% if r.state == 'queued' %}queued {{ r.waiting }}{% else %}running {{ r.elapsed }}{% endif %}{% if r.logs_url %}<br>{{ logs_link(r) }}{% endif %}</td>
 </tr>
 {% endfor %}
 </tbody></table>
@@ -119,7 +122,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
   <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
   <td>{{ run_state(r) }}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}</td>
   <td class="small">{{ r.elapsed }}</td>
-  <td class="small"><time datetime="{{ r.ended }}">{{ (r.ended or '')[:16]|replace('T', ' ') }}</time></td>
+  <td class="small"><time datetime="{{ r.ended }}">{{ (r.ended or '')[:16]|replace('T', ' ') }}</time>{% if r.logs_url %}<br>{{ logs_link(r) }}{% endif %}</td>
 </tr>
 {% endfor %}
 </tbody></table>

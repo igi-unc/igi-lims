@@ -95,6 +95,15 @@ def _lib_chip(lid, output_id, library_type, state, serial, types):
             "lims_number": format_serial(serial) if serial is not None else None}
 
 
+def logs_url(results_uri):
+    """The Cloud console page of a run's logs folder (<results_uri>_run/logs/, kept by the runner); None without one."""
+    m = re.fullmatch(r"gs://([a-z0-9][a-z0-9._-]*[a-z0-9])/(.*)", results_uri or "")
+    if not m:
+        return None
+    path = (m.group(2).rstrip("/") + "/" if m.group(2) else "") + "_run/logs/"
+    return f"https://console.cloud.google.com/storage/browser/{m.group(1)}/{path}"
+
+
 def _run_view(r, inputs, now):
     started, created, ended = _parse(r["started"]), _parse(r["created_at"]), _parse(r["ended"])
     p = A.run_progress(r)
@@ -115,7 +124,8 @@ def _run_view(r, inputs, now):
             "cancel_requested": bool(r["cancel_requested"]), "flagged": bool(r["flagged"]), "detail_code": r["detail_code"],
             "created_at": r["created_at"], "started": r["started"], "ended": r["ended"],
             "elapsed": duration(elapsed), "waiting": duration((now - created).total_seconds()) if r["state"] == "queued" else "",
-            "progress": p, "percent": pct, "stale": stale, "inputs": inputs.get(r["id"], [])}
+            "progress": p, "percent": pct, "stale": stale, "inputs": inputs.get(r["id"], []),
+            "logs_url": logs_url(r["results_uri"]) if r["state"] != "queued" else None}
 
 
 STAGE_LIST_MAX = 200      # libraries listed under a clicked stage; the rest are counted
