@@ -118,6 +118,8 @@ ATTACHMENT_DIR = os.environ.get("LIMS_ATTACHMENT_DIR") or (
 SUPABASE_URL = os.environ.get("LIMS_SUPABASE_URL") or os.environ.get("SUPABASE_URL") or None    # https://<ref>.supabase.co
 SUPABASE_SERVICE_KEY = os.environ.get("LIMS_SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or None
 STORAGE_BUCKET = os.environ.get("LIMS_STORAGE_BUCKET", "lims-attachments")
+ATTACHMENT_BUCKET = os.environ.get("LIMS_ATTACHMENT_BUCKET") or None      # Cloud Storage (Cloud Run); wins over the others
+STORAGE_EMULATOR_HOST = os.environ.get("STORAGE_EMULATOR_HOST") or None
 
 # Public demonstration instance: credentials shown on the login page, data rebuilt by
 # `flask demo-reset` or the /cron/demo-reset endpoint (Vercel cron with CRON_SECRET).
@@ -126,6 +128,9 @@ DEMO_PASSWORD = os.environ.get("LIMS_DEMO_PASSWORD", "try-the-lims")
 CRON_SECRET = os.environ.get("CRON_SECRET") or None
 MAX_CONTENT_LENGTH = 100 * 1024 * 1024
 SESSION_COOKIE_HTTPONLY = True
-SESSION_COOKIE_SECURE = bool(os.environ.get("VERCEL"))     # always HTTPS there
+# Cloud Run sets K_SERVICE. Both platforms serve HTTPS only and sit behind a proxy that terminates it.
+ON_CLOUD_RUN = bool(os.environ.get("K_SERVICE"))
+SESSION_COOKIE_SECURE = bool(os.environ.get("VERCEL")) or ON_CLOUD_RUN or os.environ.get("LIMS_SECURE_COOKIES") == "1"
+BEHIND_PROXY = ON_CLOUD_RUN or os.environ.get("LIMS_BEHIND_PROXY") == "1"     # trust one X-Forwarded-* hop
 SESSION_COOKIE_SAMESITE = "Lax"
 PERMANENT_SESSION_LIFETIME = 60 * 60 * 12
