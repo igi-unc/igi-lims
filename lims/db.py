@@ -13,6 +13,7 @@ placeholders, ``conn.execute(...).fetchone()``, ``row["col"]``, ``cur.lastrowid`
 layer and views do not know which backend is in use. SQL that is specific to one
 engine is listed in ``_pg_sql`` below; keep new SQL within that dialect.
 """
+import json
 import os
 import re
 import sqlite3
@@ -266,7 +267,9 @@ def _migrate(conn):
 
 
 # Columns added after the table first shipped. Run after schema.sql, so _migrate's table rebuilds cannot drop them.
-ADDED_COLUMNS = [("account", "slack_user_id", "TEXT"), ("data_file", "library_id", "INTEGER")]
+ADDED_COLUMNS = [("account", "slack_user_id", "TEXT"), ("data_file", "library_id", "INTEGER"),
+                 ("participant", "hla_alleles", "TEXT"), ("participant", "hla_source", "TEXT"),
+                 ("workflow_run", "manifest", "TEXT")]
 
 
 def _add_columns(conn):
@@ -470,6 +473,26 @@ def demo_reset_command(stage):
     click.echo("Accounts (password = LIMS_DEMO_PASSWORD): " + ", ".join(f"{u} ({role})" for u, _, _, role in DEMO_USERS))
 
 
+@click.command("reset-delivery")
+@click.argument("delivery_id")
+@click.option("--reason", required=True, help="Why the delivery is taken out (recorded in the audit log)")
+@click.option("--user", "username", default="admin-cli", show_default=True, help="Name recorded as the actor")
+def reset_delivery_command(delivery_id, reason, username):
+    """Test environments only: take a delivery (e.g. d-0001) back out of the database, as if it never arrived. Refused
+    unless LIMS_ALLOW_DATA_RESET=1 is set for this command. Bucket objects are not touched."""
+    if os.environ.get("LIMS_ALLOW_DATA_RESET") != "1":
+        raise click.ClickException("refused: set LIMS_ALLOW_DATA_RESET=1 for this command (test environments only)")
+    from . import automation as A
+    conn = get_db()
+    try:
+        out = A.reset_delivery(conn, A.parse("d", delivery_id), username, reason)
+    except (A.NotFound, A.Conflict, A.Invalid) as e:
+        conn.rollback()
+        raise click.ClickException(str(getattr(e, "problems", None) or e))
+    conn.commit()
+    click.echo(json.dumps(out, sort_keys=True))
+
+
 @click.command("set-password")
 @click.argument("username")
 @click.option("--password", prompt=True, hide_input=True, confirmation_prompt=True)
@@ -547,3 +570,4 @@ def init_app(app):
     app.cli.add_command(seed_demo_command)
     app.cli.add_command(demo_reset_command)
     app.cli.add_command(demo_submit_command)
+    app.cli.add_command(reset_delivery_command)

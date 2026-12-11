@@ -37,7 +37,7 @@ GATES = ("delivery_verification", "association_check", "qc_status", "same_person
 EVIDENCE = ("output_id", "lims_number", "sample_id", "sample_sheet", "none")
 TASK_KINDS = ("delivery_incomplete", "delivery_no_manifest", "file_mismatch", "file_unlisted", "promotion_failed",
               "identity_failed", "duplicate_library_type", "library_withdrawn", "library_blocked", "run_failed",
-              "run_stale", "missing_slack_id")
+              "run_stale", "missing_slack_id", "checksum_failed")
 SUBJECT_TYPES = ("delivery", "delivery_file", "library", "participant", "run")
 ASSIGNEE_ROLES = ("admins", "confirmers", "subscribers_deliveries", "subscribers_runs")
 
@@ -589,8 +589,10 @@ def participant_libraries(conn, participant_id):
                          "JOIN delivery d ON d.id = l.delivery_id WHERE s.participant_id=? AND l.state='proposed' "
                          "AND d.state <> 'associated'", (participant_id,))["n"]
     pa = _row(conn, "SELECT eligible_set_changed_at FROM participant_automation WHERE participant_id=?", (participant_id,))
+    hla_row = _row(conn, "SELECT hla_alleles FROM participant WHERE participant_id=?", (participant_id,))
     return {"participant": participant_id, "libraries": [library_dict(conn, r) for r in libs], "pending_proposals": pending,
-            "eligible_set_changed_at": pa["eligible_set_changed_at"] if pa else None}
+            "eligible_set_changed_at": pa["eligible_set_changed_at"] if pa else None,
+            "hla_alleles": [a for a in (hla_row["hla_alleles"] or "").split(",") if a] or None}
 
 
 def _flag_runs(conn, library_id, actor, why, skip_qc=False):
@@ -801,10 +803,14 @@ def _progress(value, problems):
     return out
 
 
+MANIFEST_MAX = 1_000_000
+
+
 def update_run(conn, run_id, body):
     """The worker's update. Progress (the runner's task count and message) is kept on the run for the LIMS pages; it is
     not an audited change, so a progress-only update writes no audit row."""
-    allowed = {"state", "batch_job_id", "workflows_uri", "results_uri", "started", "ended", "detail_code", "progress"}
+    allowed = {"state", "batch_job_id", "workflows_uri", "results_uri", "started", "ended", "detail_code", "progress",
+               "manifest"}
     if not isinstance(body, dict) or not body or set(body) - allowed:
         raise Invalid("body may carry " + ", ".join(sorted(allowed)) + " (at least one)")
     problems, vals = [], {}
@@ -821,9 +827,28 @@ def update_run(conn, run_id, body):
             vals[k] = _ts(body[k], k, problems)
     if "detail_code" in body and not _is("detail_code", body["detail_code"]):
         problems.append("detail_code must be a snake_case code")
+    manifest = body.get("manifest")
+    if "manifest" in body and not (isinstance(manifest, str) and 0 < len(manifest) <= MANIFEST_MAX
+                                   and "\t" in manifest.split("\n", 1)[0]):
+        problems.append(f"manifest must be the run's tab-separated manifest, at most {MANIFEST_MAX} characters")
     if problems:
         raise Invalid(problems)
     r = _run_row(conn, run_id)
+    if manifest is not None:
+        # The manifest the runner gives the workflow engine, kept for the run page. Set at launch (queued, or with the
+        # move to running) and never changed after; a repeat of the same text is accepted.
+        if r["manifest"] is not None and r["manifest"] != manifest:
+            raise Conflict("the run's manifest is already recorded")
+        if r["manifest"] is None:
+            if r["state"] != "queued":
+                raise Conflict("the manifest is recorded at launch")
+            conn.execute("UPDATE workflow_run SET manifest=? WHERE id=?", (manifest, r["id"]))
+            _audit(conn, "workflow_run", fmt("r", r["id"]), "update", WORKER,
+                   after={"manifest_sha256": hashlib.sha256(manifest.encode()).hexdigest(),
+                          "manifest_rows": manifest.count("\n")})
+            r = _run_row(conn, run_id)
+        if set(body) == {"manifest"}:
+            return run_dict(conn, r)
     cur, new = r["state"], body.get("state", r["state"])
     changes = {k: body[k] for k in ("batch_job_id", "workflows_uri", "results_uri", "detail_code") if k in body}
     changes.update(vals)
@@ -1449,6 +1474,77 @@ def withdraw_library(conn, library_id, user, reason):
         conn.execute("UPDATE data_file SET deleted_at=? WHERE id=?", (stamp, f["id"]))
         _audit(conn, "data_file", f["id"], "delete", user, reason=f"library L{lib['id']} withdrawn: {reason}")
     return library_dict(conn, _library_row(conn, lib["id"]))
+
+
+def reset_delivery(conn, delivery_id, actor, reason):
+    """Test environments only (the CLI refuses without LIMS_ALLOW_DATA_RESET=1): take a delivery back out, as if it
+    never arrived. Its runs (every attempt), their tasks, the libraries' QC results, data files and tasks, the delivery's
+    files and tasks and the delivery itself are deleted; a submitted library goes back to submitted, keeping its
+    output ID, and a library the delivery created is deleted. The audit log and bypass records are kept, and one audit
+    row records the reset. Objects in the buckets are not touched."""
+    reason = _need_reason(reason)
+    d = _delivery_row(conn, delivery_id)
+    did = fmt("d", d["id"])
+    libs = conn.execute("SELECT * FROM library WHERE delivery_id=?", (d["id"],)).fetchall()
+    lib_ids = [x["id"] for x in libs]
+    run_ids = sorted({r["run_id"] for lid in lib_ids for r in conn.execute(
+        "SELECT run_id FROM workflow_run_input WHERE library_id=?", (lid,))})
+    if run_ids:                                    # every attempt of those runs (retries share the key)
+        keys = {r["idempotency_key"] for r in conn.execute(
+            "SELECT idempotency_key FROM workflow_run WHERE id IN (%s)" % ",".join("?" * len(run_ids)), run_ids)}
+        run_ids = sorted({r["id"] for k in keys for r in conn.execute(
+            "SELECT id FROM workflow_run WHERE idempotency_key=?", (k,))})
+    others = [r["library_id"] for r in conn.execute(
+        "SELECT DISTINCT library_id FROM workflow_run_input WHERE run_id IN (%s)" % ",".join("?" * len(run_ids)), run_ids)
+        if r["library_id"] not in lib_ids] if run_ids else []
+    if others:
+        raise Conflict("runs of this delivery also used libraries from other deliveries: "
+                       + ", ".join(f"L{x}" for x in sorted(others)))
+    counts = {"runs": len(run_ids), "qc_results": 0, "data_files": 0, "tasks": 0, "files": 0,
+              "libraries_reset": 0, "libraries_deleted": 0}
+
+    def drop_tasks(kind, ids):
+        for i in ids:
+            counts["tasks"] += conn.execute("DELETE FROM task WHERE subject_type=? AND subject_id=?", (kind, str(i))).rowcount
+    for lib in libs:
+        if lib["sample_id"]:
+            qids = [r["id"] for r in conn.execute("SELECT id FROM seq_qc WHERE sample_id=? AND library_name=?",
+                                                  (lib["sample_id"], f"L{lib['id']}"))]
+            for q in qids:
+                conn.execute("DELETE FROM seq_qc_check WHERE qc_id=?", (q,))
+                conn.execute("DELETE FROM seq_qc WHERE id=?", (q,))
+            counts["qc_results"] += len(qids)
+        fids = [r["id"] for r in conn.execute("SELECT id FROM data_file WHERE library_id=?", (lib["id"],))]
+        for f in fids:
+            for q in conn.execute("SELECT id FROM seq_qc WHERE data_file_id=?", (f,)).fetchall():
+                conn.execute("DELETE FROM seq_qc_check WHERE qc_id=?", (q["id"],))
+                conn.execute("DELETE FROM seq_qc WHERE id=?", (q["id"],))
+                counts["qc_results"] += 1
+            conn.execute("DELETE FROM data_file WHERE id=?", (f,))
+        counts["data_files"] += len(fids)
+    drop_tasks("library", lib_ids + [f"L{x}" for x in lib_ids])
+    drop_tasks("run", [fmt("r", r) for r in run_ids])
+    for rid in run_ids:
+        conn.execute("UPDATE workflow_run SET supersedes=NULL WHERE supersedes=?", (rid,))
+    for rid in run_ids:
+        conn.execute("DELETE FROM workflow_run_input WHERE run_id=?", (rid,))
+        conn.execute("DELETE FROM workflow_run WHERE id=?", (rid,))
+    counts["files"] = conn.execute("DELETE FROM delivery_file WHERE delivery_id=?", (d["id"],)).rowcount
+    for lib in libs:
+        if lib["submitted_at"]:
+            conn.execute("UPDATE library SET state='submitted', delivery_id=NULL, evidence='none', confirmed_by=NULL, "
+                         "confirmed_at=NULL, association_disagreement=0, withdrawn_reason=NULL, state_changed_at=? "
+                         "WHERE id=?", (now(), lib["id"]))
+            counts["libraries_reset"] += 1
+        else:
+            conn.execute("DELETE FROM library WHERE id=?", (lib["id"],))
+            counts["libraries_deleted"] += 1
+    drop_tasks("delivery", [did])
+    conn.execute("DELETE FROM delivery WHERE id=?", (d["id"],))
+    _audit(conn, "delivery", did, "delete", actor, reason=f"test data reset: {reason}",
+           before={"folder": d["folder"], "vendor": d["vendor_code"], "libraries": [f"L{x}" for x in lib_ids],
+                   "runs": [fmt("r", r) for r in run_ids]}, after=counts)
+    return {"delivery_id": did, **counts}
 
 
 def bypass_library_gate(conn, library_id, user, gate, reason):

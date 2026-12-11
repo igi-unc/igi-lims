@@ -11,7 +11,7 @@
   <h1>Queue</h1>
   <span class="muted small">Everything waiting on a person. {% if not can_act %}Your role can see the queue but not act on it.{% endif %}</span>
 </div>
-{% if not q.count and not q.from_vendor %}<p class="muted">Nothing is waiting.</p>{% endif %}
+{% if not q.count and not q.from_vendor and not q.arriving %}<p class="muted">Nothing is waiting.</p>{% endif %}
 <div id="q-msg" class="flash" hidden role="status"></div>
 </div>
 
@@ -57,9 +57,9 @@
 {% if q.blocked %}
 <div class="card">
 <h2>Blocked libraries</h2>
-<p class="muted small">A library is blocked when its QC result or identity check failed. Admitting it records a bypass with your reason; the recorded result is kept.</p>
+<p class="muted small">A library is blocked when its QC result or identity check failed. Admitting it records a bypass with your reason; the recorded result is kept. Withdrawing it takes it out of every future run and flags the runs that used it; its files stay in the data bucket.</p>
 <table class="compact">
-<thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th>{% if can_act %}<th>Admit it anyway</th>{% endif %}</tr></thead>
+<thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th>{% if can_act %}<th>Admit it anyway</th><th>Or withdraw it</th>{% endif %}</tr></thead>
 <tbody>
 {% for x in q.blocked %}
 <tr>
@@ -75,6 +75,12 @@
       <button type="submit" class="small">Admit</button>
     </form>
     {% else %}<span class="muted small">see the library</span>{% endif %}
+  </td>
+  <td>
+    <form class="qw qinline" data-library="{{ x.library_id }}">
+      <input name="reason" placeholder="why it should not be used" size="28" required>
+      <button type="submit" class="small secondary">Withdraw</button>
+    </form>
   </td>{% endif %}
 </tr>
 {% endfor %}
@@ -118,6 +124,24 @@
   {% if can_act %}<td><details><summary class="small">Close unverified…</summary>
     <form class="qv" data-delivery="{{ x.delivery_id }}"><input name="reason" placeholder="e.g. vendor confirmed the run has no more files" size="40" required> <button type="submit" class="small secondary">Close</button></form>
   </details></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% endif %}
+
+{% if q.arriving %}
+<div class="card">
+<h2>Arriving</h2>
+<p class="muted small">Deliveries the worker is still checking against the vendor's checksum file. Nothing to do: a delivery moves up to "Confirm delivery" when every listed file has passed. Large files uploaded in parts are read by a separate checksum job, which can take tens of minutes.</p>
+<table class="compact">
+<thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Checksums checked</th><th class="num">Being checked</th><th>Last upload</th></tr></thead>
+<tbody>
+{% for x in q.arriving %}
+<tr>
+  <td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td>
+  <td class="num">{{ x.checked }} of {{ x.listed }}{% if x.mismatch %} <span class="st-blocked">({{ x.mismatch }} mismatched)</span>{% endif %}</td>
+  <td class="num">{{ x.checking }}</td><td class="small">{{ x.waiting }} ago</td>
 </tr>
 {% endfor %}
 </tbody></table>

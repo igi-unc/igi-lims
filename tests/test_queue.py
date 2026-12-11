@@ -4,7 +4,7 @@ import os
 
 from conftest import login, make_root, derive, sid
 from lims.db import get_db
-from test_automation_api import READS, TOKEN, confirm, ready_delivery, tubes, worker  # noqa: F401  (fixtures)
+from test_automation_api import READS, TOKEN, confirm, files, ready_delivery, tubes, worker  # noqa: F401  (fixtures)
 from test_qc import FX, TUM
 
 
@@ -140,3 +140,16 @@ def test_a_failed_run_can_be_retried_from_the_queue(app, worker, client, tubes):
     assert r2.status_code == 200 and r2.get_json()["attempt"] == 2
     page = client.get("/queue/").get_data(as_text=True)
     assert "Retry run" not in page
+
+
+def test_a_delivery_being_checked_shows_its_progress(app, worker, client):
+    assert worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN).status_code == 201
+    worker.put("/api/deliveries/d-0001/files", json=files(*READS[:3], state="landed"), headers=TOKEN)
+    worker.put("/api/deliveries/d-0001/files", json=files(READS[3], state="verified"), headers=TOKEN)
+    login(client, "bob")
+    q = client.get("/queue/data.json").get_json()
+    [x] = q["arriving"]
+    assert (x["delivery_id"], x["listed"], x["checked"], x["checking"]) == ("d-0001", 4, 1, 3)
+    assert q["count"] == 0                                           # nothing for a person to do
+    page = client.get("/queue/").get_data(as_text=True)
+    assert "Arriving" in page and "1 of 4" in page and "Nothing is waiting." not in page

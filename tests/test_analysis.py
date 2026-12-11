@@ -110,6 +110,8 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     q = client.get("/queue/data.json").get_json()
     assert [b["library_id"] for b in q["blocked"]] == [rna] and q["blocked"][0]["why"] == "QC result fail"
     assert [f["gate"] for f in q["blocked"][0]["failing"]] == ["qc_status"]
+    qpage = client.get("/queue/").get_data(as_text=True)
+    assert f'class="qb qinline" data-library="{rna}"' in qpage and f'class="qw qinline" data-library="{rna}"' in qpage
     stages = {s["state"]: s["n"] for s in d["stages"] + d["side_stages"]}
     assert (stages["eligible"], stages["blocked"], stages["confirmed"]) == (1, 1, 0)
     assert [s["state"] for s in d["stages"]][-3:] == ["analysis", "summarizing", "reports"]

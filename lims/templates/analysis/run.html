@@ -1,0 +1,33 @@
+{% extends "base.html" %}{% block title %}{{ r.run_id }} · IGI LIMS{% endblock %}{% block content %}
+<h1>Run <code>{{ r.run_id }}</code> <span class="pl st-{{ r.state }}">{{ r.state }}</span>
+  <a class="btn secondary" href="{{ url_for('analysis.overview') }}">Analysis</a></h1>
+
+<div class="card">
+<table class="compact"><tbody>
+<tr><th>Workflow</th><td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td></tr>
+<tr><th>Participant</th><td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td></tr>
+<tr><th>Libraries</th><td>{% for x in r.inputs %}<span class="lib" title="{{ x.library_type }}{% if x.lims_number %}, tube {{ x.lims_number }}{% endif %}">{{ x.label }}{% if x.tag %} <span class="muted small">{{ x.tag }}</span>{% endif %}</span> {% endfor %}</td></tr>
+<tr><th>State</th><td>{{ r.state }}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}
+  {% if r.progress %}<div class="small">{{ r.progress.tasks_completed }}{% if r.progress.tasks_total %} of {{ r.progress.tasks_total }}{% endif %} tasks{% if r.progress.tasks_cached %} ({{ r.progress.tasks_cached }} reused){% endif %}{% if r.progress.message %} · {{ r.progress.message }}{% endif %}</div>{% endif %}</td></tr>
+<tr><th>Time</th><td class="small">created {{ (r.created_at or '')[:16]|replace('T', ' ') }} by {{ r.created_by }}{% if r.started %} · started {{ r.started[:16]|replace('T', ' ') }}{% endif %}{% if r.ended %} · ended {{ r.ended[:16]|replace('T', ' ') }}{% endif %}{% if r.elapsed %} · {{ r.elapsed }}{% endif %}</td></tr>
+{% if r.bypass_ids %}<tr><th>Bypasses</th><td>{{ r.bypass_ids|join(', ') }}</td></tr>{% endif %}
+<tr><th>Logs</th><td>{% if r.logs_url %}<a href="{{ r.logs_url }}" target="_blank" rel="noopener">RAFT and Nextflow logs</a> <span class="muted small">(saved every 10 minutes while the run runs)</span>{% else %}<span class="muted">none until the run starts</span>{% endif %}</td></tr>
+<tr><th>Files</th><td>{% if r.results_url %}<a href="{{ r.results_url }}" target="_blank" rel="noopener">results</a>{% endif %}{% if r.workflows_url %} · <a href="{{ r.workflows_url }}" target="_blank" rel="noopener">workflow folder</a> <span class="muted small">(engine work folders{% if r.retention_days %}, kept {{ r.retention_days }} days{% endif %})</span>{% endif %}{% if r.batch_job_id %} · <span class="muted small">Batch job <code>{{ r.batch_job_id }}</code></span>{% endif %}</td></tr>
+{% if r.attempts|length > 1 %}<tr><th>Attempts</th><td>{% for a in r.attempts %}<a href="{{ url_for('analysis.run', run_id=a.run_id) }}"><code>{{ a.run_id }}</code></a> <span class="pl st-{{ a.state }}">{{ a.state }}</span>{% if a.detail_code %} <span class="muted small">{{ a.detail_code|replace('_', ' ') }}</span>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
+</tbody></table>
+</div>
+
+<div class="card" id="manifest">
+<h2>Manifest</h2>
+{% if r.manifest_rows %}
+<p class="muted small">The rows this run gave the workflow engine, one per library. A participant's HLA alleles go in Alleles; changes reach the next run, not this one.</p>
+<div class="scroll-x"><table class="compact mono-cells">
+<thead><tr>{% for h in r.manifest_header %}<th>{{ h }}</th>{% endfor %}</tr></thead>
+<tbody>{% for row in r.manifest_rows %}<tr>{% for c in row %}<td>{{ c }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+</table></div>
+<details><summary class="small muted">As text</summary><pre class="small">{{ r.manifest_text }}</pre></details>
+{% else %}
+<p class="muted">{% if r.state == 'queued' %}Recorded when the run starts.{% else %}Not recorded: this run started before the LIMS kept manifests.{% endif %}</p>
+{% endif %}
+</div>
+{% endblock %}

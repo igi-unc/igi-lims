@@ -66,7 +66,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 <tbody>
 {% for r in d.active %}
 <tr>
-  <td><code>{{ r.run_id }}</code>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
+  <td><a href="{{ url_for('analysis.run', run_id=r.run_id) }}"><code>{{ r.run_id }}</code></a>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
   <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td>
   <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
   <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
@@ -100,7 +100,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
     <div class="pd-counts">{% for k, label, n in p.stage_counts if n %}<span class="pl st-{{ k }}">{{ n }} {{ label|lower }}</span> {% endfor %}</div>
     <details><summary class="small muted">{{ p.libraries|length }} librar{{ 'y' if p.libraries|length == 1 else 'ies' }}</summary>{% for x in p.libraries %}{{ lib(x) }} {% endfor %}</details>
   </td>
-  {% for w in d.workflows %}<td>{% set r = p.runs.get(w) %}{% if r %}{{ run_state(r) }} <code class="small muted">{{ r.run_id }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>{% endfor %}
+  {% for w in d.workflows %}<td>{% set r = p.runs.get(w) %}{% if r %}{{ run_state(r) }} <a href="{{ url_for('analysis.run', run_id=r.run_id) }}"><code class="small muted">{{ r.run_id }}</code></a>{% else %}<span class="muted">—</span>{% endif %}</td>{% endfor %}
 </tr>
 {% endfor %}
 </tbody></table>
@@ -116,7 +116,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 <tbody>
 {% for r in d.recent %}
 <tr>
-  <td><code>{{ r.run_id }}</code>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
+  <td><a href="{{ url_for('analysis.run', run_id=r.run_id) }}"><code>{{ r.run_id }}</code></a>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
   <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span></td>
   <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
   <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>

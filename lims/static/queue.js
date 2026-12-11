@@ -152,6 +152,8 @@
 
   wire("form.qb", function (f) { return "/libraries/" + f.getAttribute("data-library") + "/bypass"; },
        function () { return "Library admitted; the bypass and your reason are recorded."; });
+  wire("form.qw", function (f) { return "/libraries/" + f.getAttribute("data-library") + "/withdraw"; },
+       function (f) { return "Library L" + f.getAttribute("data-library") + " withdrawn; your reason is recorded."; });
   wire("form.qt", function (f) { return "/tasks/" + f.getAttribute("data-task") + "/close"; },
        function (f) { return "Task " + f.getAttribute("data-task") + " closed."; });
   wire("form.qv", function (f) { return "/deliveries/" + f.getAttribute("data-delivery") + "/close"; },

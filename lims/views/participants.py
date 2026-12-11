@@ -3,7 +3,7 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 
 from ..auth import login_required, writer_required
 from ..db import get_db
-from .. import ids, audit, samples as svc
+from .. import ids, audit, hla, samples as svc
 from .helpers import codes, code_meaning_map
 
 bp = Blueprint("participants", __name__, url_prefix="/participants")
@@ -91,8 +91,44 @@ def detail(participant_id):
         "(SELECT COUNT(*) FROM sample s WHERE s.collection_id=c.collection_id AND s.deleted_at IS NULL AND s.status='Available') n_avail "
         "FROM collection c WHERE c.participant_id=? AND c.deleted_at IS NULL ORDER BY c.received_date, c.collection_id",
         (participant_id,)).fetchall()
+    runs = conn.execute("SELECT id, workflow, version, state, attempt, created_at, ended FROM workflow_run "
+                        "WHERE participant_id=? ORDER BY id DESC LIMIT 50", (participant_id,)).fetchall()
     return render_template("participants/detail.html", p=p, collections=collections, meanings=code_meaning_map(),
-                           labels={c["collection_id"]: svc.collection_label(c) for c in collections})
+                           labels={c["collection_id"]: svc.collection_label(c) for c in collections},
+                           hla_alleles=hla.as_list(p["hla_alleles"]), runs=runs)
+
+
+@bp.route("/<participant_id>/hla", methods=("POST",))
+@writer_required
+def set_hla(participant_id):
+    """Record (or clear) the participant's class I HLA genotype. Later run manifests carry it in Alleles; runs
+    already made keep the manifest they ran with."""
+    conn = get_db()
+    p = conn.execute("SELECT * FROM participant WHERE participant_id=?", (participant_id,)).fetchone()
+    if p is None:
+        abort(404)
+    f = request.form
+    try:
+        alleles, notes = hla.normalize(f.get("alleles", ""))
+    except ValueError as e:
+        flash(f"HLA alleles not saved: {e}", "error")
+        return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
+    source = (f.get("source") or "").strip()[:200] or None
+    if alleles and not source:
+        flash("HLA alleles not saved: say where the typing comes from (for example, the clinical HLA lab report)", "error")
+        return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
+    new = {"hla_alleles": ",".join(alleles) or None, "hla_source": source if alleles else None}
+    old = {k: p[k] for k in new}
+    if new != old:
+        conn.execute("UPDATE participant SET hla_alleles=:hla_alleles, hla_source=:hla_source WHERE participant_id=:pid",
+                     {**new, "pid": participant_id})
+        audit.log(conn, "participant", participant_id, "update", before=old, after=new)
+        conn.commit()
+        for n in notes:
+            flash(n, "ok")
+        flash("HLA alleles saved; the next workflow runs for this participant use them" if alleles
+              else "HLA alleles cleared; the next workflow runs will type HLA from the reads", "ok")
+    return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
 
 
 @bp.route("/<participant_id>/edit", methods=("GET", "POST"))

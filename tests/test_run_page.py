@@ -1,0 +1,127 @@
+"""Run page with the run's manifest, and a participant's HLA alleles (recorded by a person, handed to the worker)."""
+import pytest
+
+from conftest import login
+from lims import hla
+from lims.db import get_db
+from test_analysis import _qc_run
+from test_automation_api import TOKEN, confirmed, tubes, worker  # noqa: F401  (fixtures)
+
+MANIFEST = ("Patient_Name\tDataset\tRun_Name\tFile_Prefix\tSequencing_Method\tNormal\tGroup\tPlatform\tRead_Type\t"
+            "Sample_Type\tAlleles\n"
+            "P101\tIGI\tar-rna-tumor\tSQ00012_S1\tRNA-Seq\tFALSE\tT0\tIllumina\tshort-read\ttumor\t"
+            "HLA-A*02:01,HLA-A*24:02,HLA-B*07:02,HLA-B*44:02,HLA-C*05:01,HLA-C*07:02\n")
+
+
+def test_normalize_hla():
+    with pytest.raises(ValueError, match="C0702"):
+        hla.normalize("A*24:02, A*02:01, B*44:02, B*07:02, C0702, C*05:01")
+    got, notes = hla.normalize("A*24:02, hla-a*02:01:01  B*44:02;B*07:02 HLA-C07:02 C*05:01")
+    assert got == ["HLA-A*02:01", "HLA-A*24:02", "HLA-B*07:02", "HLA-B*44:02", "HLA-C*05:01", "HLA-C*07:02"]
+    assert notes == ["hla-a*02:01:01 was shortened to HLA-A*02:01: the binding predictors use two fields"]
+    assert hla.normalize("A*02:01 A*02:01 B*07:02 B*07:02 C*07:02 C*07:02")[0][0:2] == ["HLA-A*02:01", "HLA-A*02:01"]
+    with pytest.raises(ValueError, match="exactly two HLA-B"):
+        hla.normalize("A*02:01 A*02:01 B*07:02 C*07:02 C*07:02")
+    with pytest.raises(ValueError, match="null allele"):
+        hla.normalize("A*02:01 A*01:11N B*07:02 B*07:02 C*07:02 C*07:02")
+    with pytest.raises(ValueError, match="DRB1"):
+        hla.normalize("DRB1*15:01")
+    assert hla.normalize("  ") == ([], [])
+
+
+def test_hla_recorded_by_a_person_reaches_the_worker(app, worker, client, tubes):
+    confirmed(worker, client, tubes)                               # logs in a writer and makes P101's libraries
+    page = client.get("/participants/P101").get_data(as_text=True)
+    assert "None recorded. LENS types HLA from the reads." in page and "Record HLA alleles" in page
+    assert worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["hla_alleles"] is None
+    six = "A*02:01, A*24:02, B*07:02, B*44:02, C*05:01, C*07:02"
+    r = client.post("/participants/P101/hla", data={"alleles": six, "source": ""}, follow_redirects=True)
+    assert "say where the typing comes from" in r.get_data(as_text=True)
+    r = client.post("/participants/P101/hla", data={"alleles": "A*02:01", "source": "clinical report"}, follow_redirects=True)
+    assert "exactly two HLA-A" in r.get_data(as_text=True)
+    r = client.post("/participants/P101/hla", data={"alleles": six, "source": "clinical HLA lab, 2026-11-02"},
+                    follow_redirects=True)
+    page = r.get_data(as_text=True)
+    assert "HLA alleles saved" in page and "<code>HLA-B*44:02</code>" in page and "clinical HLA lab, 2026-11-02" in page
+    got = worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["hla_alleles"]
+    assert got == ["HLA-A*02:01", "HLA-A*24:02", "HLA-B*07:02", "HLA-B*44:02", "HLA-C*05:01", "HLA-C*07:02"]
+    with app.app_context():
+        row = get_db().execute("SELECT before_json, after_json FROM audit_log WHERE table_name='participant' "
+                               "AND record_id='P101' ORDER BY id DESC LIMIT 1").fetchone()
+        assert "HLA-C*07:02" in row["after_json"]
+    r = client.post("/participants/P101/hla", data={"alleles": "", "source": ""}, follow_redirects=True)
+    assert "HLA alleles cleared" in r.get_data(as_text=True)
+    assert worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["hla_alleles"] is None
+    login(client, "vic")                                           # a viewer sees them but cannot change them
+    assert "Record HLA alleles" not in client.get("/participants/P101").get_data(as_text=True)
+    assert client.post("/participants/P101/hla", data={"alleles": six, "source": "x"}).status_code in (302, 403)
+
+
+def test_run_page_shows_the_manifest(app, worker, client, tubes):
+    L = confirmed(worker, client, tubes)
+    rid = _qc_run(worker, sorted(L.values()))
+    page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
+    assert "Recorded when the run starts." in page
+    assert worker.patch(f"/api/runs/{rid}", json={"manifest": "no tabs here"}, headers=TOKEN).status_code == 400
+    r = worker.patch(f"/api/runs/{rid}", json={"manifest": MANIFEST, "state": "running", "batch_job_id": "igi-x-1",
+                                               "results_uri": f"gs://example-igi-results/P101/qc/{rid}/",
+                                               "started": "2026-12-11T12:00:00Z"}, headers=TOKEN)
+    assert r.status_code == 200 and r.get_json()["state"] == "running"
+    assert worker.patch(f"/api/runs/{rid}", json={"manifest": MANIFEST}, headers=TOKEN).status_code == 200   # repeat
+    assert worker.patch(f"/api/runs/{rid}", json={"manifest": MANIFEST + "x\ty\n"}, headers=TOKEN).status_code == 409
+    page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
+    assert "<th>Alleles</th>" in page and "<td>SQ00012_S1</td>" in page and "HLA-C*07:02</td>" in page
+    assert f"storage/browser/example-igi-results/P101/qc/{rid}/_run/logs/" in page
+    assert f'href="/analysis/runs/{rid}"' in client.get("/analysis/").get_data(as_text=True)
+    assert f'href="/analysis/runs/{rid}"' in client.get("/participants/P101").get_data(as_text=True)
+    assert client.get("/analysis/runs/r-999999").status_code == 404
+    assert client.get("/analysis/runs/nonsense").status_code == 404
+
+
+def test_reset_delivery_takes_test_data_back_out(app, worker, client, tubes, monkeypatch):
+    L = confirmed(worker, client, tubes)
+    wes, rna = L["ad-wes-tumor"], L["ar-rna-tumor"]
+    with app.app_context():                     # make RNA a submitted library (as the synthetic P105 ones are)
+        db = get_db()
+        db.execute("UPDATE library SET submitted_at='2026-11-01T00:00:00Z', submitted_by='bob', facility='HTSF', "
+                   "output_id='SQ00042' WHERE id=?", (rna,))
+        db.commit()
+    rid = _qc_run(worker, sorted([wes, rna]))
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-11T12:00:00Z"}, headers=TOKEN)
+    worker.patch(f"/api/runs/{rid}", json={"state": "failed", "ended": "2026-12-11T12:10:00Z",
+                                           "detail_code": "engine_failed"}, headers=TOKEN)
+    retry = client.post(f"/runs/{rid}/retry", json={})
+    assert retry.status_code == 200
+    num = {x["library_id"]: x["lims_number"] for x in
+           worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["libraries"]}
+    from test_automation_api import post_qc
+    post_qc(worker, num[rna], rna, "fail", "PASS", run=retry.get_json()["run_id"])
+    worker.post("/api/tasks", json={"kind": "library_blocked", "subject": {"type": "library", "id": rna},
+                                    "dedupe_key": f"blocked:{rna}", "assignee_roles": ["admins"]}, headers=TOKEN)
+    cli = app.test_cli_runner()
+
+    def run_cli(args):
+        with app.app_context():
+            return cli.invoke(args=args)
+    out = run_cli(["reset-delivery", "d-0001", "--reason", "replace the 2M test reads"])
+    assert out.exit_code != 0 and "LIMS_ALLOW_DATA_RESET" in out.output
+    monkeypatch.setenv("LIMS_ALLOW_DATA_RESET", "1")
+    out = run_cli(["reset-delivery", "d-0001", "--reason", "replace the 2M test reads"])
+    assert out.exit_code == 0, out.output
+    import json as _json
+    got = _json.loads(out.output.strip().splitlines()[-1])
+    assert got["runs"] == 2 and got["libraries_reset"] == 1 and got["libraries_deleted"] == 1 and got["qc_results"] == 1
+    with app.app_context():
+        db = get_db()
+        lib = db.execute("SELECT * FROM library WHERE id=?", (rna,)).fetchone()
+        assert (lib["state"], lib["delivery_id"], lib["output_id"], lib["confirmed_by"]) == ("submitted", None, "SQ00042", None)
+        assert db.execute("SELECT 1 FROM library WHERE id=?", (wes,)).fetchone() is None
+        for t in ("delivery", "delivery_file", "workflow_run", "workflow_run_input", "seq_qc"):
+            assert db.execute(f"SELECT count(*) FROM {t}").fetchone()[0] == 0, t
+        assert db.execute("SELECT count(*) FROM data_file WHERE library_id IS NOT NULL").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM task WHERE subject_type IN ('library','run','delivery')").fetchone()[0] == 0
+        a = db.execute("SELECT * FROM audit_log WHERE table_name='delivery' AND record_id='d-0001' AND action='delete'").fetchone()
+        assert a is not None and "replace the 2M test reads" in a["reason"]
+        assert db.execute("SELECT count(*) FROM audit_log WHERE table_name='workflow_run'").fetchone()[0] > 0   # kept
+    assert worker.get("/api/deliveries/d-0001", headers=TOKEN).status_code == 404
+    assert run_cli(["reset-delivery", "d-0001", "--reason", "again"]).exit_code != 0

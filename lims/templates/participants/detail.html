@@ -10,6 +10,34 @@
 </tbody></table>
 {% if g.user.role != 'viewer' %}<p><a class="btn secondary" href="{{ url_for('participants.edit', participant_id=p.participant_id) }}">Edit</a> <a class="btn" href="{{ url_for('collections.new', participant=p.participant_id) }}">Register a collection</a></p>{% endif %}
 </div>
+<div class="card" id="hla">
+<h2>HLA alleles</h2>
+{% if hla_alleles %}
+<p class="hla-list">{% for a in hla_alleles %}<code>{{ a }}</code> {% endfor %}</p>
+<p class="muted small">Source: {{ p.hla_source }}. Workflow runs started from now on carry these in the manifest's Alleles column, so LENS uses them instead of typing HLA from the reads.</p>
+{% else %}
+<p class="muted">None recorded. LENS types HLA from the reads.</p>
+{% endif %}
+{% if g.user.role != 'viewer' %}
+<details{% if not hla_alleles %} open{% endif %}><summary>{{ 'Change' if hla_alleles else 'Record' }} HLA alleles</summary>
+<form method="post" action="{{ url_for('participants.set_hla', participant_id=p.participant_id) }}" class="stack">
+  <label>Class I alleles: two each of HLA-A, HLA-B and HLA-C (repeat one if homozygous)
+    <input name="alleles" value="{{ hla_alleles|join(', ') }}" placeholder="HLA-A*02:01, HLA-A*24:02, HLA-B*07:02, HLA-B*44:02, HLA-C*05:01, HLA-C*07:02" size="80"></label>
+  <label>Source <input name="source" value="{{ p.hla_source or '' }}" placeholder="clinical HLA typing report, date" size="60"></label>
+  <p class="muted small">Two-field resolution (finer typing is shortened). Leave the alleles empty and save to clear them.</p>
+  <button class="btn">Save HLA alleles</button>
+</form>
+</details>
+{% endif %}
+</div>
+<div class="card">
+<h2>Workflow runs</h2>
+{% if runs %}
+<table class="compact"><thead><tr><th>Run</th><th>Workflow</th><th>State</th><th>Created</th><th>Ended</th></tr></thead><tbody>
+{% for r in runs %}{% set rid = 'r-%06d' % r.id %}<tr><td><a href="{{ url_for('analysis.run', run_id=rid) }}"><code>{{ rid }}</code></a>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td><td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span></td><td><span class="pl st-{{ r.state }}">{{ r.state }}</span></td><td class="small">{{ (r.created_at or '')[:16]|replace('T', ' ') }}</td><td class="small">{{ (r.ended or '')[:16]|replace('T', ' ') }}</td></tr>{% endfor %}
+</tbody></table>
+{% else %}<p class="muted">No workflow runs yet.</p>{% endif %}
+</div>
 <div class="card">
 <h2>Collections</h2>
 <table class="compact"><thead><tr><th>Collection</th><th>Received</th><th>Specimen</th><th class="num">Tubes</th><th class="num">Available</th><th></th></tr></thead><tbody>

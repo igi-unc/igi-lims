@@ -2,6 +2,7 @@
 
 Read-only. Built from the automation records (deliveries, libraries, runs, tasks); nothing here changes them.
 """
+import json
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -126,6 +127,38 @@ def _run_view(r, inputs, now):
             "elapsed": duration(elapsed), "waiting": duration((now - created).total_seconds()) if r["state"] == "queued" else "",
             "progress": p, "percent": pct, "stale": stale, "inputs": inputs.get(r["id"], []),
             "logs_url": logs_url(r["results_uri"]) if r["state"] != "queued" else None}
+
+
+def parse_manifest(text):
+    """(header, rows) of a tab-separated manifest; ([], []) without one."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return [], []
+    header = lines[0].split("\t")
+    return header, [ln.split("\t") + [""] * (len(header) - len(ln.split("\t"))) for ln in lines[1:]]
+
+
+def run_page(conn, rid, now=None):
+    now = now or datetime.now(timezone.utc)
+    r = A._run_row(conn, rid)
+    view = _run_view(r, _inputs(conn, [r["id"]]), now)
+    header, rows = parse_manifest(r["manifest"])
+    attempts = conn.execute("SELECT id, attempt, state, created_at, ended, detail_code FROM workflow_run "
+                            "WHERE idempotency_key=? ORDER BY attempt", (r["idempotency_key"],)).fetchall()
+    view.update({"manifest_header": header, "manifest_rows": rows, "manifest_text": r["manifest"],
+                 "batch_job_id": r["batch_job_id"], "workflows_uri": r["workflows_uri"], "results_uri": r["results_uri"],
+                 "bypass_ids": json.loads(r["bypass_ids_json"]), "created_by": r["created_by"],
+                 "attempts": [{"run_id": A.fmt("r", a["id"]), "attempt": a["attempt"], "state": a["state"],
+                               "created_at": a["created_at"], "ended": a["ended"], "detail_code": a["detail_code"]}
+                              for a in attempts],
+                 "results_url": _console_url(r["results_uri"]), "workflows_url": _console_url(r["workflows_uri"]),
+                 "retention_days": (A.workflow_config().get("limits") or {}).get("workflows_bucket_retention_days")})
+    return view
+
+
+def _console_url(uri):
+    m = re.fullmatch(r"gs://([a-z0-9][a-z0-9._-]*[a-z0-9])/(.*)", uri or "")
+    return f"https://console.cloud.google.com/storage/browser/{m.group(1)}/{m.group(2)}" if m else None
 
 
 STAGE_LIST_MAX = 200      # libraries listed under a clicked stage; the rest are counted
@@ -294,6 +327,17 @@ def queue(conn, now=None):
                              (d["id"],)).fetchone()["n"]
             from_vendor.append({"delivery_id": A.fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"],
                                 "reads_files": n, "waiting": duration((now - since).total_seconds()) if since else ""})
+    arriving = []
+    for d in conn.execute("SELECT * FROM delivery WHERE state='receiving' ORDER BY id"):
+        c = {r["state"]: r["n"] for r in conn.execute(
+            "SELECT state, count(*) AS n FROM delivery_file WHERE delivery_id=? AND vendor_md5 IS NOT NULL GROUP BY state",
+            (d["id"],))}
+        listed = sum(c.values())
+        since = _parse(d["last_upload_at"])
+        arriving.append({"delivery_id": A.fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"],
+                         "listed": listed, "checked": listed - c.get("landed", 0), "checking": c.get("landed", 0),
+                         "mismatch": c.get("mismatch", 0),
+                         "waiting": duration((now - since).total_seconds()) if since else ""})
     blocked = []
     for row in conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
                             "WHERE l.state='blocked' ORDER BY l.state_changed_at"):
@@ -318,5 +362,6 @@ def queue(conn, now=None):
                             "attempt": r["attempt"], "detail_code": r["detail_code"], "message": r["progress_message"],
                             "retryable": r["state"] in ("failed", "cancelled") and newest == r["attempt"]}
     return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
+            "arriving": arriving,
             "blocked": blocked, "tasks": tasks,
             "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}
