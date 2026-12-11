@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block title %}Queue{% endblock %}
+{% macro lib(x) -%}
+{%- if x.lims_number -%}<a class="pl st-{{ x.state }}" href="{{ url_for('main.go', q=x.lims_number) }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</a>
+{%- else -%}<span class="pl st-{{ x.state }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</span>{%- endif -%}
+{%- endmacro %}
+{% set can_act = g.user.role in ('admin', 'user') %}
+{% block content %}
+<div class="card">
+<div class="pd-head">
+  <h1>Queue</h1>
+  <span class="muted small">Everything waiting on a person. {% if not can_act %}Your role can see the queue but not act on it.{% endif %}</span>
+</div>
+{% if not q.count and not q.from_vendor %}<p class="muted">Nothing is waiting.</p>{% endif %}
+<div id="q-msg" class="flash" hidden role="status"></div>
+</div>
+
+{% for d in q.deliveries %}
+<div class="card qd" data-delivery="{{ d.delivery_id }}">
+<h2>Confirm delivery <code>{{ d.delivery_id }}</code></h2>
+<p class="muted small">{{ d.vendor }} · <code class="wrap">{{ d.folder }}</code> · every file arrived and matched its checksum {{ d.waiting }} ago
+· {{ d.reads_files }} reads file{{ 's' if d.reads_files != 1 }}{% if d.participants %} for {{ d.participants|join(', ') }}{% endif %}{% if d.other_files %} · {{ d.other_files }} other file{{ 's' if d.other_files != 1 }} (manifests, reports) need nothing{% endif %}.</p>
+<p class="small">Check each read set against the sample sheet. The worker's guess is filled in; choose another library, a new one, or ignore.</p>
+<table class="compact qd-files">
+<thead><tr><th>Read set</th><th class="num">Size</th><th>Participant</th><th>Belongs to</th></tr></thead>
+<tbody>
+{% for st in d.sets %}
+<tr class="qd-set" data-files='{{ st.files|map(attribute="path")|list|tojson }}'>
+  <td>{% for f in st.files %}<code class="wrap">{{ f.name }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+  <td class="num small nowrap">{{ (st.size / 1048576)|round(1) }} MB</td>
+  <td class="qd-part">{{ st.participant or '—' }}</td>
+  <td>
+    <select class="qd-choice"{% if not can_act %} disabled{% endif %}>
+      {% if not st.choice %}<option value="" selected>choose…</option>{% endif %}
+      {% for grp in d.choices %}<optgroup label="{{ grp.participant }}">
+        {% for o in grp.options %}<option value="{{ o.value }}" data-participant="{{ grp.participant if grp.participant != 'No participant yet' else '' }}"{% if o.new %} data-new="1" data-lims="{{ o.lims_number }}" data-type="{{ o.library_type }}"{% endif %}{% if o.value == st.choice %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+      </optgroup>{% endfor %}
+      <optgroup label="Other">
+        <option value="new">New library (no submission recorded)…</option>
+        <option value="ignore"{% if st.choice == 'ignore' %} selected{% endif %}>Not a library's reads (ignore)</option>
+      </optgroup>
+    </select>
+    <div class="qd-new" hidden>
+      <label>Tube <input class="qd-lims" inputmode="numeric" maxlength="6" size="7" placeholder="LIMS no."{% if not can_act %} disabled{% endif %}></label>
+      <label>Type <select class="qd-type"{% if not can_act %} disabled{% endif %}><option value="">choose…</option>{% for t in q.library_types %}<option>{{ t }}</option>{% endfor %}</select></label>
+      <label class="qd-reason">Reason, if the tube does not suit the type <input class="qd-why"{% if not can_act %} disabled{% endif %}></label>
+    </div>
+  </td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% if can_act %}<p><button type="button" class="qd-confirm">Confirm delivery {{ d.delivery_id }}</button> <span class="muted small">Recorded in the audit log under your name.</span></p>{% endif %}
+<div class="qd-problems flash error" hidden></div>
+</div>
+{% endfor %}
+
+{% if q.blocked %}
+<div class="card">
+<h2>Blocked libraries</h2>
+<p class="muted small">A library is blocked when its QC result or identity check failed. Admitting it records a bypass with your reason; the recorded result is kept.</p>
+<table class="compact">
+<thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th>{% if can_act %}<th>Admit it anyway</th>{% endif %}</tr></thead>
+<tbody>
+{% for x in q.blocked %}
+<tr>
+  <td>{{ lib(x) }}</td>
+  <td>{% if x.participant %}<a href="{{ url_for('participants.detail', participant_id=x.participant) }}">{{ x.participant }}</a>{% endif %}</td>
+  <td>{{ x.why }}</td>
+  <td class="small">{{ x.waiting }}</td>
+  {% if can_act %}<td>
+    {% if x.failing %}
+    <form class="qb qinline" data-library="{{ x.library_id }}">
+      <select name="gate">{% for f in x.failing %}<option value="{{ f.gate }}">{{ f.label }} ({{ f.status }})</option>{% endfor %}</select>
+      <input name="reason" placeholder="why this library is fine to use" size="34" required>
+      <button type="submit" class="small">Admit</button>
+    </form>
+    {% else %}<span class="muted small">see the library</span>{% endif %}
+  </td>{% endif %}
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% endif %}
+
+{% if q.tasks %}
+<div class="card">
+<h2>Open tasks</h2>
+<table class="compact">
+<thead><tr><th>Task</th><th>Kind</th><th>About</th><th>Assigned to</th><th>Open for</th>{% if can_act %}<th></th>{% endif %}</tr></thead>
+<tbody>
+{% for t in q.tasks %}
+<tr>
+  <td><code>{{ t.task_id }}</code></td>
+  <td>{{ t.kind|replace('_', ' ') }}</td>
+  <td>{{ t.subject.type }} <code>{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}
+    {% if t.run %}<br><span class="small">{{ t.run.workflow }} for {{ t.run.participant }}, attempt {{ t.run.attempt }}, {{ t.run.state }}{% if t.run.detail_code %}: <code>{{ t.run.detail_code }}</code>{% endif %}</span>
+    {% if t.run.message %}<br><span class="small muted wrap">{{ t.run.message[:200] }}</span>{% endif %}{% endif %}</td>
+  <td class="small">{{ t.assignees|join(', ') or '—' }}</td>
+  <td class="small">{{ t.waiting }}</td>
+  {% if can_act %}<td>{% if t.run and t.run.retryable %}<button type="button" class="small qr" data-run="{{ t.subject.id }}" data-task="{{ t.task_id }}">Retry run</button> {% endif %}<form class="qt qinline" data-task="{{ t.task_id }}"><input name="reason" placeholder="what was done (optional)" size="26"> <button type="submit" class="small secondary">Close</button></form></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% endif %}
+
+{% if q.from_vendor %}
+<div class="card">
+<h2>Waiting on the vendor</h2>
+<p class="muted small">Uploads that stopped before every listed file arrived. Nothing to do unless the vendor says they have finished; then close the delivery without full verification, with a reason.</p>
+<table class="compact">
+<thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Reads files</th><th>Last upload</th>{% if can_act %}<th></th>{% endif %}</tr></thead>
+<tbody>
+{% for x in q.from_vendor %}
+<tr>
+  <td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td>
+  <td class="num">{{ x.reads_files }}</td><td class="small">{{ x.waiting }} ago</td>
+  {% if can_act %}<td><details><summary class="small">Close unverified…</summary>
+    <form class="qv" data-delivery="{{ x.delivery_id }}"><input name="reason" placeholder="e.g. vendor confirmed the run has no more files" size="40" required> <button type="submit" class="small secondary">Close</button></form>
+  </details></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% endif %}
+
+{% if can_act %}<script src="{{ url_for('static', filename='queue.js') }}"></script>{% endif %}
+{% endblock %}

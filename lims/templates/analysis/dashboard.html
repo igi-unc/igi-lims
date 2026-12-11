@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+{% block title %}Analysis{% endblock %}
+{% macro lib(x) -%}
+{%- if x.lims_number -%}<a class="pl st-{{ x.state }}" href="{{ url_for('main.go', q=x.lims_number) }}" title="{{ x.library_type or 'type not set' }} · {{ x.state|replace('_', ' ') }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</a>
+{%- else -%}<span class="pl st-{{ x.state }}" title="{{ x.library_type or 'type not set' }} · {{ x.state|replace('_', ' ') }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</span>{%- endif -%}
+{%- endmacro %}
+{% macro run_state(r) -%}
+<span class="pl st-{{ r.state }}">{{ r.state }}{% if r.percent is not none and r.state == 'running' %} {{ r.percent }}%{% endif %}</span>
+{%- endmacro %}
+{% macro logs_link(r) -%}
+<a href="{{ r.logs_url }}" target="_blank" rel="noopener" title="RAFT and Nextflow logs for {{ r.run_id }} (saved every 10 minutes while it runs)">logs</a>
+{%- endmacro %}
+{% block content %}
+<div class="card pd">
+<div class="pd-head">
+  <h1>Analysis</h1>
+  <span class="muted small">Updated <time datetime="{{ d.generated }}">{{ d.generated[11:16] }} UTC</time> · refreshes every minute</span>
+</div>
+{% if d.automation.paused %}<div class="flash warn">Automation is paused: nothing new is launched until an admin resumes it. Runs already going carry on.</div>{% endif %}
+
+<div class="tiles">
+  <div class="tile"><div class="n">{{ d.totals.running }}</div><div class="muted small">running</div></div>
+  <div class="tile"><div class="n">{{ d.totals.queued }}</div><div class="muted small">queued{% if d.automation.max_concurrent_runs %} (at most {{ d.automation.max_concurrent_runs }} run at once){% endif %}</div></div>
+  <a class="tile pd-link{% if d.totals.needs_person %} pd-attn{% endif %}" href="{{ url_for('queue.index') }}"><div class="n">{{ d.totals.needs_person }}</div><div class="muted small">waiting on a person: see Queue</div></a>
+  <div class="tile"><div class="n">{{ d.totals.succeeded_7d }}</div><div class="muted small">succeeded, last 7 days</div></div>
+  <div class="tile{% if d.totals.failed_7d %} pd-bad{% endif %}"><div class="n">{{ d.totals.failed_7d }}</div><div class="muted small">failed, last 7 days</div></div>
+</div>
+
+<h2>Libraries by stage</h2>
+{% macro stage_attrs(s, extra='') -%}
+class="pd-stage {{ extra }} st-{{ s.state }}" role="button" tabindex="0" data-stage="{{ s.state }}" data-n="{{ s.n }}"
+aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <= d.hover_max) %} title="{{ s.help }}"{% endif %}
+{%- endmacro %}
+<div class="pd-stages">
+<ol class="pd-flow">
+  {% for s in d.stages %}<li {{ stage_attrs(s) }}><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></li>{% endfor %}
+</ol>
+<div class="pd-side">
+  {% for s in d.side_stages %}<div {{ stage_attrs(s, 'pd-branch') }}><span class="n">{{ s.n }}</span> <span class="k">{{ s.label }}</span></div>{% endfor %}
+</div>
+</div>
+{% for s in d.stages + d.side_stages %}
+{% if 0 < s.n <= d.hover_max %}<template id="pd-pop-{{ s.state }}"><div class="pd-pop-head"><b>{{ s.label }}</b> <span class="muted">{{ s.help }}</span></div>
+<ul>{% for x in s.libraries %}<li><span class="pl st-{{ x.state }}">{{ x.label }}</span> <span class="muted">{{ x.library_type or 'type not set' }}{% if x.participant %} · {{ x.participant }}{% endif %}</span></li>{% endfor %}</ul></template>{% endif %}
+<section class="pd-list" id="pd-list-{{ s.state }}" hidden>
+  <h3>{{ s.label }} <span class="muted small">{{ s.n }} librar{{ 'y' if s.n == 1 else 'ies' }} · {{ s.help }}</span></h3>
+  {% if s.state == 'blocked' and s.n %}<p class="small">A person admits a blocked library (or leaves it blocked) in the <a href="{{ url_for('queue.index') }}">Queue</a>.</p>{% endif %}
+  {% if s.libraries %}
+  <table class="compact"><thead><tr><th>Library</th><th>Type</th><th>Participant</th><th>LIMS number</th></tr></thead><tbody>
+  {% for x in s.libraries %}<tr><td>{{ lib(x) }}</td><td>{{ x.library_type or '—' }}</td>
+    <td>{% if x.participant %}<a href="{{ url_for('participants.detail', participant_id=x.participant) }}">{{ x.participant }}</a>{% else %}—{% endif %}</td>
+    <td>{% if x.lims_number %}<code>{{ x.lims_number }}</code>{% else %}—{% endif %}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if s.more %}<p class="muted small">and {{ s.more }} more</p>{% endif %}
+  {% else %}<p class="muted small">No libraries at this stage.</p>{% endif %}
+</section>
+{% endfor %}
+<p class="muted small">Submitted → data in → confirmed by a person → QC → eligible → analysis workflows → results summarized → reports. A library that fails QC or the identity check leaves the line as blocked until a person admits it. Click a stage to list its libraries; a stage with fewer than 10 lists them on hover.</p>
+</div>
+
+<div class="card">
+<h2>Runs in progress</h2>
+{% if d.active %}
+<table class="compact pd-runs">
+<thead><tr><th>Run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>State</th><th>Progress</th><th>Time</th></tr></thead>
+<tbody>
+{% for r in d.active %}
+<tr>
+  <td><code>{{ r.run_id }}</code>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
+  <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td>
+  <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
+  <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
+  <td>{{ run_state(r) }}{% if r.cancel_requested %} <span class="tag warn">cancel requested</span>{% endif %}{% if r.flagged %} <span class="tag warn" title="an input library was withdrawn or blocked after launch">flagged</span>{% endif %}</td>
+  <td class="pd-prog">
+    {% if r.state == 'queued' %}<span class="muted small">waiting to start</span>
+    {% elif r.progress %}
+      {% if r.percent is not none %}<div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ r.percent }}"><span style="width:{{ r.percent }}%"></span></div>{% endif %}
+      <span class="small">{{ r.progress.tasks_completed }}{% if r.progress.tasks_total %} of {{ r.progress.tasks_total }}{% endif %} tasks{% if r.progress.tasks_cached %} ({{ r.progress.tasks_cached }} reused){% endif %}</span>
+      {% if r.progress.message %}<div class="muted small">{{ r.progress.message }}</div>{% endif %}
+    {% else %}<span class="muted small">no progress reported yet</span>{% endif %}
+    {% if r.stale %}<div class="small pd-stale">no update for {{ r.stale }}</div>{% endif %}
+  </td>
+  <td class="small">{% if r.state == 'queued' %}queued {{ r.waiting }}{% else %}running {{ r.elapsed }}{% endif %}{% if r.logs_url %}<br>{{ logs_link(r) }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% else %}<p class="muted">No runs are queued or running.</p>{% endif %}
+</div>
+
+<div class="card">
+<h2>By participant</h2>
+{% if d.participants %}
+<table class="compact pd-parts">
+<thead><tr><th>Participant</th><th>Libraries</th>{% for w in d.workflows %}<th>{{ w }}</th>{% endfor %}</tr></thead>
+<tbody>
+{% for p in d.participants %}
+<tr>
+  <td><a href="{{ url_for('participants.detail', participant_id=p.participant) }}">{{ p.participant }}</a></td>
+  <td>
+    <div class="pd-counts">{% for k, label, n in p.stage_counts if n %}<span class="pl st-{{ k }}">{{ n }} {{ label|lower }}</span> {% endfor %}</div>
+    <details><summary class="small muted">{{ p.libraries|length }} librar{{ 'y' if p.libraries|length == 1 else 'ies' }}</summary>{% for x in p.libraries %}{{ lib(x) }} {% endfor %}</details>
+  </td>
+  {% for w in d.workflows %}<td>{% set r = p.runs.get(w) %}{% if r %}{{ run_state(r) }} <code class="small muted">{{ r.run_id }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>{% endfor %}
+</tr>
+{% endfor %}
+</tbody></table>
+<p class="muted small">Each workflow column shows that participant's latest run.</p>
+{% else %}<p class="muted">No libraries yet. They appear here once a sequencing submission is recorded or data arrives.</p>{% endif %}
+</div>
+
+<div class="card">
+<h2>Finished in the last {{ d.recent_days }} days</h2>
+{% if d.recent %}
+<table class="compact">
+<thead><tr><th>Run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>Result</th><th>Took</th><th>Ended</th></tr></thead>
+<tbody>
+{% for r in d.recent %}
+<tr>
+  <td><code>{{ r.run_id }}</code>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
+  <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span></td>
+  <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
+  <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
+  <td>{{ run_state(r) }}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}</td>
+  <td class="small">{{ r.elapsed }}</td>
+  <td class="small"><time datetime="{{ r.ended }}">{{ (r.ended or '')[:16]|replace('T', ' ') }}</time>{% if r.logs_url %}<br>{{ logs_link(r) }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% else %}<p class="muted">No runs finished recently.</p>{% endif %}
+</div>
+<script>
+// Stages: a click lists the stage's libraries below (kept in the URL hash, so the minute reload keeps it open);
+// hovering or focusing a stage with fewer than 10 libraries shows them in a small popover.
+(function () {
+  var boxes = document.querySelectorAll(".pd-stage");
+  function open(k) {
+    boxes.forEach(function (b) { b.setAttribute("aria-expanded", b.dataset.stage === k ? "true" : "false"); });
+    document.querySelectorAll(".pd-list").forEach(function (p) { p.hidden = p.id !== "pd-list-" + k; });
+    history.replaceState(null, "", k ? "#stage=" + k : location.pathname + location.search);
+  }
+  var pop = document.createElement("div");
+  pop.className = "pd-pop"; pop.hidden = true; pop.setAttribute("role", "tooltip");
+  document.body.appendChild(pop);
+  function show(b) {
+    var t = document.getElementById("pd-pop-" + b.dataset.stage);
+    if (!t) return;
+    pop.replaceChildren(t.content.cloneNode(true));
+    var r = b.getBoundingClientRect();
+    pop.style.left = (window.scrollX + r.left) + "px";
+    pop.style.top = (window.scrollY + r.bottom + 6) + "px";
+    pop.hidden = false;
+  }
+  function hide() { pop.hidden = true; }
+  boxes.forEach(function (b) {
+    b.addEventListener("click", function () { hide(); open(b.getAttribute("aria-expanded") === "true" ? "" : b.dataset.stage); });
+    b.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); }
+      if (e.key === "Escape") hide();
+    });
+    b.addEventListener("mouseenter", function () { show(b); });
+    b.addEventListener("mouseleave", hide);
+    b.addEventListener("focus", function () { show(b); });
+    b.addEventListener("blur", hide);
+  });
+  var m = /^#stage=([a-z_]+)$/.exec(location.hash);
+  if (m && document.getElementById("pd-list-" + m[1])) open(m[1]);
+})();
+// Reload once a minute while the tab is visible; a hidden tab reloads when it is shown again.
+(function () {
+  var due = Date.now() + 60000;
+  setInterval(function () { if (!document.hidden && Date.now() >= due) location.reload(); }, 5000);
+})();
+</script>
+{% endblock %}

@@ -84,7 +84,7 @@
 <table class="compact"><tbody>
 {% for d, v in attrs %}<tr><th>{{ d.label if d else v.key }}</th><td>{{ v.value }}{% if d and d.unit %} {{ d.unit }}{% endif %}
   {% if v.source_attachment_id %}<a class="muted" href="{{ url_for('samples.get_attachment', attachment_id=v.source_attachment_id) }}" title="from instrument file">⇣ file #{{ v.source_attachment_id }}</a>{% endif %}</td></tr>
-{% else %}<tr><td class="muted">No metadata recorded.{% if g.user.role != 'viewer' %} Add it with Edit, or via Import QC.{% endif %}</td></tr>{% endfor %}
+{% else %}<tr><td class="muted">No metadata recorded.{% if g.user.role != 'viewer' %} Add it with Edit, or with <a href="{{ url_for('qc.upload') }}">Import instrument results</a> (QC menu).{% endif %}</td></tr>{% endfor %}
 </tbody></table>
 <h3>Label</h3>
 <img class="label-img" src="{{ url_for('samples.label_svg', sample_id=s.sample_id) }}" alt="{% for row in label %}{{ row }} {% endfor %}">
@@ -142,7 +142,7 @@
   <label><span class="lbl">Kind</span><select name="kind">{% for k in ('trace','image','report','other') %}<option>{{ k }}</option>{% endfor %}</select></label>
   <label class="wide"><span class="lbl">Notes</span><input type="text" name="notes"></label>
 </div><button type="submit">Attach</button></form></details>
-<p class="muted">Instrument QC exports go through <a href="{{ url_for('qc.upload') }}">Import QC</a>, which also fills the metadata fields.</p>
+<p class="muted">Instrument QC exports go through <a href="{{ url_for('qc.upload') }}">Import instrument results</a>, which also fills the metadata fields.</p>
 {% endif %}
 
 <h2>Data files</h2>

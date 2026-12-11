@@ -216,6 +216,12 @@ def _migrate(conn):
     for col in ("registry_id", "registry_instance"):
         if _table_exists(conn, "data_file") and not _has_column(conn, "data_file", col):
             conn.execute(f"ALTER TABLE data_file ADD COLUMN {col} TEXT")
+    if _table_exists(conn, "workflow_run") and not _has_column(conn, "workflow_run", "progress_updated"):
+        for col, kind in (("progress_completed", "INTEGER"), ("progress_total", "INTEGER"), ("progress_cached", "INTEGER"),
+                          ("progress_message", "TEXT"), ("progress_updated", "TEXT")):
+            conn.execute(f"ALTER TABLE workflow_run ADD COLUMN {col} {kind}")
+    if _table_exists(conn, "workflow_run") and not _has_column(conn, "workflow_run", "progress_phase"):
+        conn.execute("ALTER TABLE workflow_run ADD COLUMN progress_phase TEXT")
     if _table_exists(conn, "print_job") and not _has_column(conn, "print_job", "reprint_reason"):
         conn.execute("ALTER TABLE print_job ADD COLUMN reprint_reason TEXT")
     if is_postgres(conn):
@@ -480,7 +486,7 @@ def set_password_command(username, password):
 
 # Columns added to existing tables by later versions: their absence makes the first request run init_db,
 # whose _migrate adds them (tables are covered by ALL_TABLES).
-REQUIRED_COLUMNS = [("library", "made_by"), ("account", "slack_user_id"), ("data_file", "library_id"), ("sample", "serial"), ("print_job", "reprint_reason"), ("data_file", "registry_id"), ("seq_qc", "library_name")]
+REQUIRED_COLUMNS = [("library", "made_by"), ("workflow_run", "progress_phase"), ("account", "slack_user_id"), ("data_file", "library_id"), ("sample", "serial"), ("print_job", "reprint_reason"), ("data_file", "registry_id"), ("seq_qc", "library_name")]
 
 
 def _table_exists(conn, table):

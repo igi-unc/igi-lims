@@ -60,7 +60,7 @@ export FLASK_APP=app
 ```
 
 On Windows use `.venv\Scripts\` in place of `.venv/bin/` and `set FLASK_APP=app`.
-On Python 3.9 pip skips allotropy, so Import QC accepts TapeStation and Countess
+On Python 3.9 pip skips allotropy, so the instrument import accepts TapeStation and Countess
 files but not Qubit or NanoDrop until a newer Python is used.
 To reuse a database from another machine, copy its `instance/lims.db` (and the
 `instance/attachments` folder) into the clone before starting; the server must
@@ -157,7 +157,7 @@ http://127.0.0.1:5000 on the laptop.
   (library assay, peptide HLA class).
 * **Attachments** (traces, images, reports) are stored under `ATTACHMENT_DIR`
   with an md5, per tube.
-* **Import QC** takes one instrument export, shows each row with a suggested
+* **Import instrument results** (QC menu, Sample QC tab) takes one instrument export, shows each row with a suggested
   tube ID (auto-matched when the instrument sample name contains the tube ID),
   and writes the chosen values into the metadata fields with a link back to the
   stored file. Readers: Qubit 4 and NanoDrop One via
@@ -248,11 +248,18 @@ that row, so a scraper can safely run twice; a new run adds rows beside the old 
   one per quick-qc check; `qc_status` also accepts PASS/WARN/FAIL/NA. Put every field of the
   library's `*.metrics.json` in `metrics`: unknown names are kept and can be charted.
 
-**Sequencing QC** (menu) charts the results across libraries: verdicts per check, the
+**QC** (menu) has two tabs. **Sample QC** lists the instrument values on tubes (concentration,
+purity ratios, RIN/DIN/DV200, fragment size, cell counts and viability) with participant and
+material filters, and holds the import. **Sequencing QC** charts the results across libraries: verdicts per check, the
 distribution of any numeric metric by assay / platform / participant / cohort, a scatter of
 any two metrics, and a worst-first table. Filters narrow by participant, cohort, assay,
 platform and workflow; points link to the tube. The page draws plain SVG (no chart library)
 and reads `/seq-qc/data.json`. The demo has fictional quick-qc results ("demo values").
+
+**Analysis** (menu) is the automation dashboard: libraries by stage, runs in progress with task
+progress, each participant's latest run per workflow, and recent results. **Queue** (menu) is what
+waits on a person (deliveries to confirm, blocked libraries, open tasks), with the actions to clear
+it. See `docs/AUTOMATION.md`.
 
 ## Scanning kit and reagent boxes
 
