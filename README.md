@@ -187,6 +187,11 @@ Wherever `<key>` appears, it may be a sample ID or a LIMS number (`42` or `00004
 | `/api/files?assay=&participant=` | data files joined to tubes |
 | `/api/samples/<key>/registry-fields` | prefill for the Slack data librarian: `{found, lims_number, safe: {participant_id, sample_type, analyte, platform, library_type, species}, phi: {sample_id, unc_id, dates, operator}}`. `safe` uses the bot's vocabulary, `null` plus a reason where there is no clean mapping; everything outside `phi` may appear in a Slack channel; unknown tube = 404 `{found: false}` |
 
+### Automation (igi-automaton)
+
+Deliveries, libraries, workflow runs, tasks and Slack notices from the cloud worker have their own
+endpoints and session-only actions: see [docs/AUTOMATION.md](docs/AUTOMATION.md).
+
 ### Write-back from the data librarian
 
 `POST /api/samples/<key>/files` records that a registry dataset holds this tube's data, so the
@@ -415,7 +420,7 @@ config.py            ID format, runtime settings (database, storage, demo mode)
 app.py               entry point (flask / gunicorn)
 lims/schema.sql      tables
 lims/seed.py         initial code lists and derivation rules
-lims/demo.py         `flask seed-demo` / `flask demo-reset`: demonstration data and accounts
+lims/demo.py         `flask seed-demo` / `flask demo-reset` / `flask demo-submit`: demonstration data and accounts
 lims/db.py           SQLite or PostgreSQL connection; CLI commands
 lims/storage.py      attachment bytes: local directory or Supabase Storage bucket
 lims/ids.py          compose / parse / validate IDs, issue aliquots

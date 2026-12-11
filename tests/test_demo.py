@@ -205,4 +205,12 @@ def test_seed_demo_command_submitted_stage(app):
         r = runner.invoke(args=["seed-demo", "--stage", "submitted", "--user", "bob"])
         assert r.exit_code == 0, r.output
         assert "submitted for sequencing" in r.output
+        assert "P105: 15 libraries submitted to HTSF" in r.output.replace("Synthetic participant ", "")
+        db = get_db()
+        libs = db.execute("SELECT l.state, l.made_by, l.output_id, s.material_code, s.participant_id FROM library l "
+                          "JOIN sample s ON s.sample_id = l.sample_id").fetchall()
+        assert len(libs) == 30 and {r["state"] for r in libs} == {"submitted"} and {r["material_code"] for r in libs} == {"LIB"}
+        assert len({r["output_id"] for r in libs}) == 30
+        r = runner.invoke(args=["demo-submit", "--user", "bob"])
+        assert r.exit_code == 0 and "Nothing to do" in r.output
         assert get_db().execute("SELECT COUNT(*) FROM data_file").fetchone()[0] == 0

@@ -1,0 +1,1526 @@
+"""Automation records: deliveries, libraries, runs, tasks, bypasses and Slack notices (igi-automaton WP2).
+
+The rules live here; two thin layers call them:
+
+* lims/views/automation_api.py: the worker, with the write token (contract: igi-automaton
+  contracts/openapi/lims-automation.yaml). It can only make worker-owned moves.
+* lims/views/automation.py: people, in a browser session. The six session-only actions of the build spec
+  (confirm a delivery, close one unverified, withdraw a library, bypass a gate, pause or resume, launch,
+  retry or cancel a run) exist only there.
+
+Every state change writes an audit_log row with the worker or the person as actor. No response built here
+carries a sample ID: tubes are named by LIMS number.
+"""
+import functools
+import hashlib
+import json
+import os
+import re
+from datetime import datetime, timezone
+
+import yaml
+from flask import current_app
+
+from . import audit, samples as svc
+from .db import format_serial, is_postgres
+
+WORKER = "worker"           # audit actor for the token API
+CONTRACT_DIR = os.path.join(os.path.dirname(__file__), "contracts")
+
+DELIVERY_STATES = ("receiving", "incomplete", "awaiting_association", "associated")
+WORKER_DELIVERY_STATES = ("receiving", "incomplete", "awaiting_association")
+FILE_STATES = ("landed", "verified", "mismatch", "unlisted", "promoted")
+LIBRARY_STATES = ("submitted", "proposed", "confirmed", "qc_running", "eligible", "blocked", "withdrawn")
+RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled")
+FINAL_RUN_STATES = ("succeeded", "failed", "cancelled")
+GATES = ("delivery_verification", "association_check", "qc_status", "same_person", "launch_conditions")
+EVIDENCE = ("output_id", "lims_number", "sample_id", "sample_sheet", "none")
+TASK_KINDS = ("delivery_incomplete", "delivery_no_manifest", "file_mismatch", "file_unlisted", "promotion_failed",
+              "identity_failed", "duplicate_library_type", "library_withdrawn", "library_blocked", "run_failed",
+              "run_stale", "missing_slack_id")
+SUBJECT_TYPES = ("delivery", "delivery_file", "library", "participant", "run")
+ASSIGNEE_ROLES = ("admins", "confirmers", "subscribers_deliveries", "subscribers_runs")
+
+# Moves the worker's token may make (contract: setLibraryState). Everything else is a person's.
+TOKEN_LIBRARY_MOVES = {("confirmed", "qc_running"), ("qc_running", "eligible"), ("qc_running", "blocked"),
+                       ("qc_running", "confirmed"), ("eligible", "blocked")}
+REASON_CODES = ("qc_pass", "qc_fail", "identity_pass", "identity_fail", "identity_na", "qc_run_failed")
+# queued -> failed is a launch that never started (bad image, quota): the worker records it with a detail_code.
+RUN_MOVES = {("queued", "running"), ("running", "succeeded"), ("running", "failed"), ("queued", "failed")}
+
+RE = {
+    "delivery_id": re.compile(r"d-[0-9]{4,}"), "run_id": re.compile(r"r-[0-9]{6,}"),
+    "task_id": re.compile(r"t-[0-9]{6,}"), "bypass_id": re.compile(r"b-[0-9]{6,}"),
+    "notification_id": re.compile(r"n-[0-9]{6,}"), "participant": re.compile(r"P[0-9]{3}"),
+    "lims_number": re.compile(r"[0-9]{6}"), "output_id": re.compile(r"(SQ|MS)[0-9]{5}"),
+    "vendor_code": re.compile(r"[A-Z][A-Z0-9-]{1,15}"), "workflow": re.compile(r"[a-z][a-z0-9_-]{1,31}"),
+    "version": re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}"), "md5": re.compile(r"[0-9a-f]{32}"),
+    "sha256": re.compile(r"[0-9a-f]{64}"), "generation": re.compile(r"[0-9]+"),
+    "gcs_uri": re.compile(r"gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9](/.*)?"),
+    "gcs_prefix": re.compile(r"gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]/(.*/)?"),
+    "dedupe_key": re.compile(r"[a-z0-9_:.-]{3,128}"), "template": re.compile(r"[a-z][a-z0-9_]{1,40}"),
+    "detail_code": re.compile(r"[a-z][a-z0-9_]{1,63}"), "slack_ts": re.compile(r"[0-9]+\.[0-9]+"),
+    "slack_user": re.compile(r"[UW][A-Z0-9]{6,}"),
+}
+
+
+class Invalid(ValueError):
+    """400: the request does not validate."""
+    def __init__(self, problems):
+        self.problems = [problems] if isinstance(problems, str) else list(problems)
+        super().__init__("; ".join(self.problems))
+
+
+class Conflict(ValueError):
+    """409: not allowed from the current state, or not with a token."""
+    def __init__(self, message, **extra):
+        self.extra = extra
+        super().__init__(message)
+
+
+class NotFound(LookupError):
+    pass
+
+
+# ------------------------------------------------------------------ contracts (vendored from igi-automaton)
+
+@functools.lru_cache(maxsize=None)
+def _contract(name):
+    with open(os.path.join(CONTRACT_DIR, name)) as f:
+        return yaml.safe_load(f)
+
+
+def library_types():
+    """code -> entry of contracts/library_types.yaml (tag, role, accepted_materials, ...)."""
+    return {t["code"]: t for t in _contract("library_types.yaml")["library_types"]}
+
+
+def workflow_config():
+    return _contract("workflows.yaml")
+
+
+def gate_config():
+    return workflow_config()["gate"]
+
+
+def templates():
+    return _contract("notification_templates.yaml")
+
+
+def seed(conn):
+    """Load the library_type code list and the automation switch row. Runs on every init-db, so a new LIMS
+    image carrying a new contract version updates the list (removed codes are deactivated, never deleted)."""
+    types = _contract("library_types.yaml")["library_types"]
+    for i, t in enumerate(types):
+        conn.execute("INSERT OR IGNORE INTO code_list(category, code, meaning, active, sort_order) VALUES ('library_type',?,?,1,?)",
+                     (t["code"], t["description"], i))
+        conn.execute("UPDATE code_list SET meaning=?, active=1, sort_order=? WHERE category='library_type' AND code=?",
+                     (t["description"], i, t["code"]))
+    codes = [t["code"] for t in types]
+    conn.execute("UPDATE code_list SET active=0 WHERE category='library_type' AND code NOT IN (%s)" % ",".join("?" * len(codes)), codes)
+    conn.execute("INSERT OR IGNORE INTO automation_state(id, paused) VALUES (1, 0)")
+
+
+# ------------------------------------------------------------------ small helpers
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ts(value, field, problems):
+    """A worker-supplied timestamp, normalised to the LIMS's UTC format."""
+    try:
+        d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        problems.append(f"{field} must be an ISO 8601 date-time")
+        return None
+    if d.tzinfo is None:
+        problems.append(f"{field} must carry a time zone")
+        return None
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fmt(kind, n):
+    if n is None:
+        return None
+    return {"d": f"d-{int(n):04d}"}.get(kind) or f"{kind}-{int(n):06d}"
+
+
+def parse(kind, text):
+    """'d-0042' -> 42. NotFound for anything else, so a malformed id reads as a missing object."""
+    m = re.fullmatch(kind + r"-([0-9]+)", str(text or ""))
+    if not m:
+        raise NotFound(f"no such {kind} id")
+    return int(m.group(1))
+
+
+def _is(kind, value):
+    return isinstance(value, str) and RE[kind].fullmatch(value) is not None
+
+
+def _row(conn, sql, params=()):
+    return conn.execute(sql, params).fetchone()
+
+
+def _tube_by_number(conn, lims_number):
+    if not _is("lims_number", lims_number):
+        return None
+    return _row(conn, "SELECT * FROM sample WHERE serial=?", (int(lims_number),))
+
+
+def _participant_of(conn, sample_id):
+    r = _row(conn, "SELECT participant_id FROM sample WHERE sample_id=?", (sample_id,)) if sample_id else None
+    return r["participant_id"] if r else None
+
+
+def touch_eligible_set(conn, participant_id):
+    """Launch condition 3: the quiet period restarts whenever a participant's eligible set changes."""
+    if participant_id is None:
+        return
+    conn.execute("INSERT OR IGNORE INTO participant_automation(participant_id) VALUES (?)", (participant_id,))
+    conn.execute("UPDATE participant_automation SET eligible_set_changed_at=? WHERE participant_id=?", (now(), participant_id))
+
+
+def _audit(conn, table, record_id, action, actor, before=None, after=None, reason=None):
+    audit.log(conn, table, record_id, action, before=before, after=after, reason=reason, username=actor)
+
+
+# ------------------------------------------------------------------ deliveries
+
+def _delivery_row(conn, delivery_id):
+    r = _row(conn, "SELECT * FROM delivery WHERE id=?", (delivery_id,))
+    if r is None:
+        raise NotFound("no such delivery")
+    return r
+
+
+def delivery_dict(conn, d):
+    counts = {k: 0 for k in ("files",) + FILE_STATES}
+    for r in conn.execute("SELECT state, count(*) AS n FROM delivery_file WHERE delivery_id=? GROUP BY state", (d["id"],)):
+        counts[r["state"]] = r["n"]
+        counts["files"] += r["n"]
+    return {"delivery_id": fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"], "state": d["state"],
+            "unverified": bool(d["unverified"]), "first_seen": d["first_seen"], "last_upload_at": d["last_upload_at"],
+            "completed_at": d["completed_at"], "closed_by": d["closed_by"], "counts": counts}
+
+
+def _file_dict(f):
+    return {"incoming_path": f["incoming_path"], "generation": f["generation"], "size": f["size"],
+            "computed_md5": f["computed_md5"], "vendor_md5": f["vendor_md5"], "state": f["state"],
+            "data_uri": f["data_uri"], "is_reads": bool(f["is_reads"]), "manifest_path": f["manifest_path"],
+            "ignored": bool(f["ignored"]), "library_id": f["library_id"], "canonical_name": f["canonical_name"],
+            "updated_at": f["updated_at"]}
+
+
+def delivery_detail(conn, delivery_id):
+    d = _delivery_row(conn, delivery_id)
+    out = delivery_dict(conn, d)
+    out["files"] = [_file_dict(f) for f in conn.execute(
+        "SELECT * FROM delivery_file WHERE delivery_id=? ORDER BY incoming_path", (d["id"],))]
+    out["libraries"] = [library_dict(conn, r) for r in conn.execute(
+        "SELECT * FROM library WHERE delivery_id=? ORDER BY id", (d["id"],))]
+    return out
+
+
+def create_or_fetch_delivery(conn, body):
+    """(delivery dict, created?)."""
+    vendor, folder = body.get("vendor"), body.get("folder")
+    problems = []
+    if not _is("vendor_code", vendor):
+        problems.append("vendor must be a vendor code such as VND-A")
+    if not isinstance(folder, str) or not 0 < len(folder) <= 255 or "/" in folder or folder in (".", ".."):
+        problems.append("folder must be one path segment of 1 to 255 characters")
+    extra = set(body) - {"vendor", "folder"}
+    if extra:
+        problems.append("unknown fields: " + ", ".join(sorted(extra)))
+    if problems:
+        raise Invalid(problems)
+    d = _row(conn, "SELECT * FROM delivery WHERE vendor_code=? AND folder=?", (vendor, folder))
+    if d:
+        return delivery_dict(conn, d), False
+    if _row(conn, "SELECT 1 FROM vendor WHERE code=?", (vendor,)) is None:
+        conn.execute("INSERT INTO vendor(code, name) VALUES (?,?)", (vendor, vendor))
+        _audit(conn, "vendor", vendor, "insert", WORKER, after={"code": vendor})
+    cur = conn.execute("INSERT INTO delivery(vendor_code, folder) VALUES (?,?)", (vendor, folder))
+    _audit(conn, "delivery", fmt("d", cur.lastrowid), "insert", WORKER, after={"vendor": vendor, "state": "receiving"})
+    return delivery_dict(conn, _delivery_row(conn, cur.lastrowid)), True
+
+
+def list_deliveries(conn, states=None):
+    sql, params = "SELECT * FROM delivery", []
+    if states:
+        sql += " WHERE state IN (%s)" % ",".join("?" * len(states))
+        params = list(states)
+    return [delivery_dict(conn, d) for d in conn.execute(sql + " ORDER BY id", params)]
+
+
+def set_delivery_state(conn, delivery_id, body):
+    """Worker-owned moves only. `associated` is set when a person confirms the delivery."""
+    state = body.get("state")
+    if set(body) != {"state"} or state not in DELIVERY_STATES:
+        raise Invalid("body must be {state: receiving | incomplete | awaiting_association}")
+    if state not in WORKER_DELIVERY_STATES:
+        raise Conflict("a delivery becomes associated only when a person confirms it in the LIMS")
+    d = _delivery_row(conn, delivery_id)
+    if d["state"] == "associated":
+        raise Conflict("the delivery is associated; its state is final")
+    if d["state"] == state:
+        return delivery_dict(conn, d)
+    completed = d["completed_at"]
+    if state == "awaiting_association":
+        n = _row(conn, "SELECT count(*) AS n, sum(CASE WHEN state='promoted' THEN 1 ELSE 0 END) AS p FROM delivery_file "
+                       "WHERE delivery_id=?", (d["id"],))
+        if not n["n"] or n["n"] != n["p"]:
+            raise Conflict("every file must be promoted before the delivery awaits association")
+        completed = completed or now()
+    else:
+        completed = None
+    conn.execute("UPDATE delivery SET state=?, completed_at=? WHERE id=?", (state, completed, d["id"]))
+    _audit(conn, "delivery", fmt("d", d["id"]), "update", WORKER, before={"state": d["state"]}, after={"state": state})
+    return delivery_dict(conn, _delivery_row(conn, d["id"]))
+
+
+FILE_FIELDS = {"incoming_path", "generation", "size", "computed_md5", "vendor_md5", "state", "data_uri", "is_reads", "manifest_path"}
+
+
+def _check_file(d, f, i, problems):
+    p = f"files[{i}]"
+    if not isinstance(f, dict):
+        problems.append(f"{p} must be an object")
+        return
+    extra = set(f) - FILE_FIELDS
+    if extra:
+        problems.append(f"{p}: unknown fields " + ", ".join(sorted(extra)) + " (ignored and library_id are set by people)")
+    for k in ("incoming_path", "generation", "size", "state", "is_reads"):
+        if k not in f:
+            problems.append(f"{p}.{k} is required")
+    path = f.get("incoming_path")
+    if not isinstance(path, str) or not path.startswith(d["folder"] + "/") or len(path) > 1024 \
+            or any(seg in ("", ".", "..") for seg in path.split("/")):
+        problems.append(f"{p}.incoming_path must be a clean path inside the delivery folder")
+    if "generation" in f and not _is("generation", f.get("generation")):
+        problems.append(f"{p}.generation must be a decimal string")
+    if "size" in f and (not isinstance(f.get("size"), int) or isinstance(f.get("size"), bool) or f["size"] < 0):
+        problems.append(f"{p}.size must be a whole number of bytes")
+    for k in ("computed_md5", "vendor_md5"):
+        if f.get(k) is not None and not _is("md5", f[k]):
+            problems.append(f"{p}.{k} must be 32 lowercase hex digits or null")
+    if "state" in f and f.get("state") not in FILE_STATES:
+        problems.append(f"{p}.state must be one of " + ", ".join(FILE_STATES))
+    if f.get("data_uri") is not None and not _is("gcs_uri", f["data_uri"]):
+        problems.append(f"{p}.data_uri must be a gs:// URI")
+    if f.get("state") == "promoted" and not f.get("data_uri"):
+        problems.append(f"{p}: a promoted file needs its data_uri")
+    if "is_reads" in f and not isinstance(f.get("is_reads"), bool):
+        problems.append(f"{p}.is_reads must be true or false")
+    mp = f.get("manifest_path")
+    if mp is not None and (not isinstance(mp, str) or len(mp) > 1024):
+        problems.append(f"{p}.manifest_path must be a path or null")
+
+
+def upsert_files(conn, delivery_id, body):
+    """Rows keyed by incoming_path. A newer generation replaces the row and restarts it at the given state; an
+    older one is ignored; a promoted row is final."""
+    d = _delivery_row(conn, delivery_id)
+    files = body.get("files") if isinstance(body, dict) else None
+    if not isinstance(files, list) or not files or set(body) != {"files"}:
+        raise Invalid("body must be {files: [...]} with at least one file")
+    problems = []
+    for i, f in enumerate(files):
+        _check_file(d, f, i, problems)
+    paths = [f.get("incoming_path") for f in files if isinstance(f, dict)]
+    if len(paths) != len(set(paths)):
+        problems.append("each incoming_path may appear once per call")
+    if problems:
+        raise Invalid(problems)
+    if d["state"] == "associated":
+        raise Conflict("the delivery is associated; new or changed files need a new delivery folder")
+    stamp, uploaded = now(), False
+    for f in files:
+        old = _row(conn, "SELECT * FROM delivery_file WHERE delivery_id=? AND incoming_path=?", (d["id"], f["incoming_path"]))
+        vals = (f["generation"], f["size"], f.get("computed_md5"), f.get("vendor_md5"), f["state"], f.get("data_uri"),
+                1 if f["is_reads"] else 0, f.get("manifest_path"), stamp)
+        if old is None:
+            conn.execute("INSERT INTO delivery_file(generation, size, computed_md5, vendor_md5, state, data_uri, is_reads, "
+                         "manifest_path, updated_at, delivery_id, incoming_path) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         vals + (d["id"], f["incoming_path"]))
+            uploaded = True
+            _audit(conn, "delivery_file", f"{fmt('d', d['id'])}:{f['incoming_path']}", "insert", WORKER,
+                   after={"state": f["state"], "generation": f["generation"]})
+            continue
+        if old["state"] == "promoted":
+            continue                                    # final
+        if int(f["generation"]) < int(old["generation"]):
+            continue                                    # a stale event
+        if int(f["generation"]) > int(old["generation"]):
+            uploaded = True                             # a re-upload: verified from the start
+        before = {k: old[k] for k in ("state", "generation", "computed_md5", "vendor_md5", "data_uri")}
+        after = {"state": f["state"], "generation": f["generation"], "computed_md5": f.get("computed_md5"),
+                 "vendor_md5": f.get("vendor_md5"), "data_uri": f.get("data_uri")}
+        conn.execute("UPDATE delivery_file SET generation=?, size=?, computed_md5=?, vendor_md5=?, state=?, data_uri=?, "
+                     "is_reads=?, manifest_path=?, updated_at=? WHERE id=?", vals + (old["id"],))
+        if before != after:
+            _audit(conn, "delivery_file", f"{fmt('d', d['id'])}:{f['incoming_path']}", "update", WORKER, before=before, after=after)
+    if uploaded:
+        conn.execute("UPDATE delivery SET last_upload_at=? WHERE id=?", (stamp, d["id"]))
+    return delivery_detail(conn, d["id"])
+
+
+def _release_proposals(conn, delivery_id, actor, keep=()):
+    """Undo the delivery's proposals: a submitted library goes back to waiting for data; a new one is deleted."""
+    gone = []
+    for lib in conn.execute("SELECT * FROM library WHERE delivery_id=? AND state='proposed'", (delivery_id,)).fetchall():
+        if lib["id"] in keep:
+            continue
+        conn.execute("UPDATE delivery_file SET library_id=NULL WHERE library_id=?", (lib["id"],))
+        if lib["submitted_at"]:
+            conn.execute("UPDATE library SET state='submitted', delivery_id=NULL, evidence='none', state_changed_at=? WHERE id=?",
+                         (now(), lib["id"]))
+            _audit(conn, "library", lib["id"], "update", actor, before={"state": "proposed", "delivery": fmt("d", delivery_id)},
+                   after={"state": "submitted"})
+        else:
+            conn.execute("DELETE FROM library WHERE id=?", (lib["id"],))
+        gone.append(lib["id"])
+    return gone
+
+
+def _matches_submitted(conn, lib, lims_number, library_type):
+    """A proposal or confirmation that names a submitted library may repeat its tube and type, not change them."""
+    problems = []
+    if lims_number is not None:
+        own = _row(conn, "SELECT serial FROM sample WHERE sample_id=?", (lib["sample_id"],))
+        if str(lims_number).zfill(6) not in (format_serial(own["serial"]), _submitted_tube(conn, lib)):
+            problems.append(f"library {lib['id']} was submitted for tube {_submitted_tube(conn, lib)}")
+    if library_type is not None and library_type != lib["library_type"]:
+        problems.append(f"library {lib['id']} was submitted as {lib['library_type']}")
+    return problems
+
+
+def put_proposals(conn, delivery_id, body):
+    """Replace the delivery's proposals. A proposal names a submitted library (library_id, found by its output ID, or
+    by tube and type), or proposes a new one, possibly leaving the tube or the type empty."""
+    d = _delivery_row(conn, delivery_id)
+    props = body.get("proposals") if isinstance(body, dict) else None
+    if not isinstance(props, list) or set(body) != {"proposals"}:
+        raise Invalid("body must be {proposals: [...]}")
+    if d["state"] == "associated":
+        raise Conflict("the delivery was confirmed; proposals can no longer change")
+    files = {f["incoming_path"]: f for f in conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],))}
+    problems, seen, resolved, named = [], set(), [], set()
+    types = library_types()
+    for i, p in enumerate(props):
+        q = f"proposals[{i}]"
+        if not isinstance(p, dict):
+            problems.append(f"{q} must be an object")
+            continue
+        extra = set(p) - {"files", "lims_number", "library_type", "output_id", "evidence", "library_id"}
+        missing = {"files", "lims_number", "library_type", "evidence"} - set(p)
+        if extra or missing:
+            problems.append(f"{q}: " + "; ".join(filter(None, ["unknown " + ", ".join(sorted(extra)) if extra else "",
+                                                               "missing " + ", ".join(sorted(missing)) if missing else ""])))
+            continue
+        fl = p["files"]
+        if not isinstance(fl, list) or not fl:
+            problems.append(f"{q}.files must list at least one file")
+            fl = []
+        for path in fl:
+            if path not in files:
+                problems.append(f"{q}: file {path!r} is not in this delivery")
+            elif path in seen:
+                problems.append(f"{q}: file {path!r} is in two proposals")
+            elif not files[path]["is_reads"]:
+                problems.append(f"{q}: file {path!r} is not reads; reports and sample sheets stay with the delivery")
+            seen.add(path)
+        target = None
+        if p.get("library_id") is not None:
+            lid = p["library_id"]
+            target = _row(conn, "SELECT * FROM library WHERE id=?", (lid,)) if isinstance(lid, int) and not isinstance(lid, bool) else None
+            open_here = target is not None and (target["state"] == "submitted" or
+                                                (target["state"] == "proposed" and target["delivery_id"] == d["id"]))
+            if not open_here or lid in named:
+                problems.append(f"{q}.library_id is not a submitted library waiting for data")
+                target = None
+            else:
+                named.add(lid)
+                problems += [f"{q}: {x}" for x in _matches_submitted(conn, target, p["lims_number"], p["library_type"])]
+        tube = None
+        if p["lims_number"] is not None and target is None:
+            tube = _tube_by_number(conn, p["lims_number"])
+            if tube is None or tube["deleted_at"]:
+                problems.append(f"{q}.lims_number does not name a tube in the LIMS")
+        if p["library_type"] is not None and p["library_type"] not in types:
+            problems.append(f"{q}.library_type is not a library type")
+        if p.get("output_id") is not None and not _is("output_id", p["output_id"]):
+            problems.append(f"{q}.output_id must look like SQ00012")
+        if p["evidence"] not in EVIDENCE:
+            problems.append(f"{q}.evidence must be one of " + ", ".join(EVIDENCE))
+        resolved.append((p, tube, target))
+    if problems:
+        raise Invalid(problems)
+    released = _release_proposals(conn, d["id"], WORKER)
+    out = []
+    for p, tube, target in resolved:
+        if target is not None:
+            conn.execute("UPDATE library SET state='proposed', delivery_id=?, evidence=?, state_changed_at=? WHERE id=?",
+                         (d["id"], p["evidence"], now(), target["id"]))
+            lid = target["id"]
+        else:
+            lid = conn.execute("INSERT INTO library(delivery_id, sample_id, library_type, output_id, evidence, state) "
+                               "VALUES (?,?,?,?,?,'proposed')",
+                               (d["id"], tube["sample_id"] if tube else None, p["library_type"], p.get("output_id"),
+                                p["evidence"])).lastrowid
+        for path in p["files"]:
+            conn.execute("UPDATE delivery_file SET library_id=? WHERE delivery_id=? AND incoming_path=?", (lid, d["id"], path))
+        out.append(lid)
+    _audit(conn, "library", fmt("d", d["id"]), "propose", WORKER, before={"released": released},
+           after={"proposed": [{"library_id": lid, "submitted": t is not None, "lims_number": p["lims_number"],
+                                "library_type": p["library_type"], "files": len(p["files"]), "evidence": p["evidence"]}
+                               for lid, (p, _, t) in zip(out, resolved)]})
+    return [library_dict(conn, _library_row(conn, lid)) for lid in out]
+
+
+# ------------------------------------------------------------------ libraries
+
+def _library_row(conn, library_id):
+    r = _row(conn, "SELECT * FROM library WHERE id=?", (library_id,))
+    if r is None:
+        raise NotFound("no such library")
+    return r
+
+
+def _bypass_dict(b):
+    sid = b["subject_id"]
+    subject = {"type": b["subject_type"], "id": int(sid) if b["subject_type"] == "library" else sid}
+    if b["subject_workflow"]:
+        subject["workflow"] = b["subject_workflow"]
+    return {"bypass_id": fmt("b", b["id"]), "gate": b["gate"], "subject": subject, "user": b["username"],
+            "reason": b["reason"], "time": b["bypass_time"]}
+
+
+def _library_bypasses(conn, library_id):
+    return conn.execute("SELECT * FROM bypass WHERE subject_type='library' AND subject_id=? ORDER BY id",
+                        (str(library_id),)).fetchall()
+
+
+_IDENTITY = {"pass": "PASS", "fail": "FAIL", "not_assessed": "NA", "warn": "FAIL"}   # a warned identity is not a PASS
+
+
+def qc_results(conn, lib):
+    """The newest QC result posted for this library (POST /api/samples/<n>/qc with library 'L<id>'), and the newest
+    same-person verdict."""
+    none = {"status": None, "run_id": None, "recorded_at": None}
+    if not lib["sample_id"]:
+        return dict(none), dict(none)
+    name = f"L{lib['id']}"
+    q = _row(conn, "SELECT * FROM seq_qc WHERE sample_id=? AND library_name=? ORDER BY recorded_at DESC, id DESC LIMIT 1",
+             (lib["sample_id"], name))
+    run = lambda rid: rid if _is("run_id", rid) else None
+    qc = {"status": q["qc_status"], "run_id": run(q["workflow_run_id"]), "recorded_at": q["recorded_at"]} if q else dict(none)
+    c = _row(conn, "SELECT c.status, q.workflow_run_id, q.recorded_at FROM seq_qc_check c JOIN seq_qc q ON q.id = c.qc_id "
+                   "WHERE q.sample_id=? AND q.library_name=? AND c.check_name=? ORDER BY q.recorded_at DESC, q.id DESC LIMIT 1",
+             (lib["sample_id"], name, gate_config()["identity_check"]))
+    ident = {"status": _IDENTITY.get(c["status"]), "run_id": run(c["workflow_run_id"]), "recorded_at": c["recorded_at"]} \
+        if c else dict(none)
+    return qc, ident
+
+
+def gate_status(conn, lib):
+    """(qc ok, identity ok) counting bypasses. A bypass never changes the recorded result."""
+    qc, ident = qc_results(conn, lib)
+    gates = {b["gate"] for b in _library_bypasses(conn, lib["id"])}
+    g = gate_config()
+    qc_ok = qc["status"] in g["qc_pass_statuses"] or "qc_status" in gates
+    id_ok = ident["status"] in list(g["identity_pass_statuses"]) + ["NA"] or "same_person" in gates
+    return qc_ok, id_ok
+
+
+def _runs_using(conn, library_id):
+    return [r["run_id"] for r in conn.execute("SELECT run_id FROM workflow_run_input WHERE library_id=? ORDER BY run_id", (library_id,))]
+
+
+def _submitted_tube(conn, lib):
+    """The tube handed over: the LIB tube itself when made in-house, its parent when the facility made it."""
+    if not lib["sample_id"]:
+        return None
+    s = _row(conn, "SELECT serial, parent_id FROM sample WHERE sample_id=?", (lib["sample_id"],))
+    if lib["made_by"] == "facility" and s["parent_id"]:
+        s = _row(conn, "SELECT serial, parent_id FROM sample WHERE sample_id=?", (s["parent_id"],))
+    return format_serial(s["serial"])
+
+
+def library_dict(conn, lib):
+    tube = _row(conn, "SELECT serial, participant_id FROM sample WHERE sample_id=?", (lib["sample_id"],)) if lib["sample_id"] else None
+    lt = library_types().get(lib["library_type"]) if lib["library_type"] else None
+    qc, ident = qc_results(conn, lib)
+    n = _row(conn, "SELECT count(*) AS n FROM delivery_file WHERE library_id=?", (lib["id"],))["n"]
+    flagged = [fmt("r", r["id"]) for r in conn.execute(
+        "SELECT r.id FROM workflow_run r JOIN workflow_run_input i ON i.run_id = r.id WHERE i.library_id=? AND r.flagged=1 "
+        "ORDER BY r.id", (lib["id"],))]
+    return {"library_id": lib["id"], "delivery_id": fmt("d", lib["delivery_id"]) if lib["delivery_id"] else None,
+            "submitted_tube": _submitted_tube(conn, lib), "made_by": lib["made_by"], "facility": lib["facility"],
+            "submission": lib["submission_code"], "submitted_at": lib["submitted_at"],
+            "participant": tube["participant_id"] if tube else None,
+            "lims_number": format_serial(tube["serial"]) if tube else None,
+            "library_type": lib["library_type"], "output_id": lib["output_id"], "tag": lt["tag"] if lt else None,
+            "state": lib["state"], "state_changed_at": lib["state_changed_at"], "confirmed_by": lib["confirmed_by"],
+            "confirmed_at": lib["confirmed_at"], "qc": qc, "identity": ident,
+            "bypasses": [_bypass_dict(b) for b in _library_bypasses(conn, lib["id"])], "file_count": n,
+            "association_disagreement": bool(lib["association_disagreement"]), "flagged_runs": flagged}
+
+
+def list_libraries(conn, states):
+    if not states:
+        raise Invalid("state is required, e.g. ?state=confirmed")
+    bad = [s for s in states if s not in LIBRARY_STATES]
+    if bad:
+        raise Invalid("unknown library state: " + ", ".join(bad))
+    return [library_dict(conn, r) for r in conn.execute(
+        "SELECT * FROM library WHERE state IN (%s) ORDER BY id" % ",".join("?" * len(states)), states)]
+
+
+def participant_libraries(conn, participant_id):
+    if not _is("participant", participant_id) or _row(
+            conn, "SELECT 1 FROM participant WHERE participant_id=? AND deleted_at IS NULL", (participant_id,)) is None:
+        raise NotFound("no such participant")
+    libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
+                        "AND l.state <> 'proposed' ORDER BY l.id", (participant_id,)).fetchall()
+    pending = _row(conn, "SELECT count(*) AS n FROM library l JOIN sample s ON s.sample_id = l.sample_id "
+                         "JOIN delivery d ON d.id = l.delivery_id WHERE s.participant_id=? AND l.state='proposed' "
+                         "AND d.state <> 'associated'", (participant_id,))["n"]
+    pa = _row(conn, "SELECT eligible_set_changed_at FROM participant_automation WHERE participant_id=?", (participant_id,))
+    return {"participant": participant_id, "libraries": [library_dict(conn, r) for r in libs], "pending_proposals": pending,
+            "eligible_set_changed_at": pa["eligible_set_changed_at"] if pa else None}
+
+
+def _flag_runs(conn, library_id, actor, why, skip_qc=False):
+    """Flag the runs that used a library. A library blocked by QC does not flag the QC runs that judged it."""
+    runs = _runs_using(conn, library_id)
+    if skip_qc:
+        qc = {name for name, wf in workflow_config()["workflows"].items() if wf.get("trigger") == "on_confirmation"}
+        runs = [rid for rid in runs if _row(conn, "SELECT workflow FROM workflow_run WHERE id=?", (rid,))["workflow"] not in qc]
+    for rid in runs:
+        r = _row(conn, "SELECT flagged FROM workflow_run WHERE id=?", (rid,))
+        if not r["flagged"]:
+            conn.execute("UPDATE workflow_run SET flagged=1 WHERE id=?", (rid,))
+            _audit(conn, "workflow_run", fmt("r", rid), "flag", actor, after={"flagged": True, "library_id": library_id},
+                   reason=why)
+    return runs
+
+
+def _move_library(conn, lib, state, actor, reason=None, extra_after=None):
+    """Write a library state change and its consequences: the eligible-set clock, flagged runs and the task."""
+    stamp = now()
+    conn.execute("UPDATE library SET state=?, state_changed_at=? WHERE id=?", (state, stamp, lib["id"]))
+    _audit(conn, "library", lib["id"], "update", actor, before={"state": lib["state"]},
+           after={"state": state, **(extra_after or {})}, reason=reason)
+    if "eligible" in (lib["state"], state):
+        touch_eligible_set(conn, _participant_of(conn, lib["sample_id"]))
+    if state in ("blocked", "withdrawn"):
+        runs = _flag_runs(conn, lib["id"], actor, f"library L{lib['id']} {state}", skip_qc=state == "blocked")
+        if runs:
+            kind = "library_blocked" if state == "blocked" else "library_withdrawn"
+            open_task(conn, {"kind": kind, "subject": {"type": "library", "id": lib["id"]},
+                             "dedupe_key": f"{kind}:{lib['id']}", "assignee_roles": ["admins", "confirmers"]}, actor)
+
+
+def set_library_state(conn, library_id, body):
+    """The worker's moves: confirmed -> qc_running; qc_running -> eligible, blocked or confirmed; eligible -> blocked."""
+    problems = []
+    state = body.get("state") if isinstance(body, dict) else None
+    if not isinstance(body, dict) or set(body) - {"state", "run_id", "reason_code"}:
+        problems.append("body may carry state, run_id and reason_code only")
+    if state not in LIBRARY_STATES:
+        problems.append("state must be a library state")
+    if body.get("run_id") is not None and not _is("run_id", body.get("run_id")):
+        problems.append("run_id must look like r-000183")
+    if body.get("reason_code") is not None and body.get("reason_code") not in REASON_CODES:
+        problems.append("reason_code must be one of " + ", ".join(REASON_CODES))
+    if problems:
+        raise Invalid(problems)
+    lib = _library_row(conn, library_id)
+    if lib["state"] == state:
+        return library_dict(conn, lib)
+    if (lib["state"], state) not in TOKEN_LIBRARY_MOVES:
+        raise Conflict(f"{lib['state']} -> {state} is not a worker move; withdrawing and bypassing are done by people "
+                       "in the LIMS")
+    if state == "eligible":
+        qc_ok, id_ok = gate_status(conn, lib)
+        if not (qc_ok and id_ok):
+            raise Conflict("the recorded QC and same-person results do not make this library eligible "
+                           f"(QC {'ok' if qc_ok else 'not passed'}, same-person {'ok' if id_ok else 'not passed'})")
+    _move_library(conn, lib, state, WORKER, extra_after={k: body[k] for k in ("run_id", "reason_code") if body.get(k)})
+    return library_dict(conn, _library_row(conn, library_id))
+
+
+# ------------------------------------------------------------------ runs
+
+def idempotency_key(workflow, version, library_ids, params):
+    """contracts/README.md: SHA-256 of canonical JSON, sorted keys, no whitespace, UTF-8."""
+    doc = {"library_ids": sorted(int(x) for x in library_ids), "params": params, "version": version, "workflow": workflow}
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def _run_row(conn, run_id):
+    r = _row(conn, "SELECT * FROM workflow_run WHERE id=?", (run_id,))
+    if r is None:
+        raise NotFound("no such run")
+    return r
+
+
+def run_dict(conn, r):
+    inputs = [x["library_id"] for x in conn.execute(
+        "SELECT library_id FROM workflow_run_input WHERE run_id=? ORDER BY library_id", (r["id"],))]
+    return {"run_id": fmt("r", r["id"]), "workflow": r["workflow"], "version": r["version"], "runner": r["runner"],
+            "participant": r["participant_id"], "attempt": r["attempt"], "input_library_ids": inputs,
+            "idempotency_key": r["idempotency_key"], "trigger": r["trigger"], "state": r["state"],
+            "batch_job_id": r["batch_job_id"], "workflows_uri": r["workflows_uri"], "results_uri": r["results_uri"],
+            "supersedes": fmt("r", r["supersedes"]), "bypass_ids": json.loads(r["bypass_ids_json"]),
+            "cancel_requested": bool(r["cancel_requested"]), "flagged": bool(r["flagged"]), "created_at": r["created_at"],
+            "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"]}
+
+
+def _input_states(workflow):
+    """QC runs take freshly confirmed libraries; every other workflow takes eligible ones."""
+    wf = workflow_config()["workflows"][workflow]
+    return ("confirmed", "qc_running") if wf.get("trigger") == "on_confirmation" else ("eligible",)
+
+
+def _insert_run(conn, actor, workflow, version, runner, participant, library_ids, key, trigger, params, bypass_ids,
+                supersedes=None, attempt=1):
+    cur = conn.execute(
+        "INSERT INTO workflow_run(workflow, version, runner, participant_id, attempt, idempotency_key, trigger, "
+        "params_json, bypass_ids_json, supersedes, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (workflow, version, runner, participant, attempt, key, trigger, json.dumps(params, sort_keys=True),
+         json.dumps(bypass_ids), supersedes, actor))
+    for lid in sorted(set(library_ids)):
+        conn.execute("INSERT INTO workflow_run_input(run_id, library_id) VALUES (?,?)", (cur.lastrowid, lid))
+    _audit(conn, "workflow_run", fmt("r", cur.lastrowid), "insert", actor,
+           after={"workflow": workflow, "version": version, "participant": participant, "inputs": sorted(set(library_ids)),
+                  "trigger": trigger, "attempt": attempt, "bypass_ids": bypass_ids})
+    return cur.lastrowid
+
+
+def create_run(conn, body):
+    """The worker's automatic launch (trigger auto, attempt 1). Rejected when the idempotency key exists."""
+    need = {"workflow", "version", "runner", "participant", "input_library_ids", "idempotency_key", "params", "bypass_ids"}
+    if not isinstance(body, dict):
+        raise Invalid("body must be an object")
+    problems = []
+    if set(body) - need - {"supersedes"} or need - set(body):
+        problems.append("required: " + ", ".join(sorted(need)) + "; optional: supersedes")
+        raise Invalid(problems)
+    wf, ver = body["workflow"], body["version"]
+    if not _is("workflow", wf) or wf not in workflow_config()["workflows"]:
+        problems.append("workflow is not configured")
+    if not _is("version", ver):
+        problems.append("version is not a version string")
+    if body["runner"] not in ("raft", "cromwell", "stub"):
+        problems.append("runner must be raft, cromwell or stub")
+    part = body["participant"]
+    if not _is("participant", part) or _row(conn, "SELECT 1 FROM participant WHERE participant_id=? AND deleted_at IS NULL",
+                                            (part,)) is None:
+        problems.append("participant does not exist")
+    ids = body["input_library_ids"]
+    if not isinstance(ids, list) or not ids or len(set(ids)) != len(ids) or \
+            not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in ids):
+        problems.append("input_library_ids must be distinct library ids")
+        ids = []
+    if not isinstance(body["params"], dict):
+        problems.append("params must be an object")
+    if not _is("sha256", body["idempotency_key"]):
+        problems.append("idempotency_key must be 64 lowercase hex digits")
+    bids = body["bypass_ids"]
+    if not isinstance(bids, list) or not all(_is("bypass_id", b) for b in bids):
+        problems.append("bypass_ids must be a list of bypass ids")
+        bids = []
+    if problems:
+        raise Invalid(problems)
+    for b in bids:
+        if _row(conn, "SELECT 1 FROM bypass WHERE id=?", (parse("b", b),)) is None:
+            problems.append(f"bypass {b} does not exist")
+    allowed = _input_states(wf)
+    for lid in ids:
+        lib = _row(conn, "SELECT * FROM library WHERE id=?", (lid,))
+        if lib is None:
+            problems.append(f"library {lid} does not exist")
+        elif _participant_of(conn, lib["sample_id"]) != part:
+            problems.append(f"library {lid} does not belong to {part}")
+        elif lib["state"] not in allowed:
+            problems.append(f"library {lid} is {lib['state']}; {wf} takes {' or '.join(allowed)} libraries")
+    key = idempotency_key(wf, ver, ids, body["params"])
+    if body["idempotency_key"] != key:
+        problems.append("idempotency_key does not match the workflow, version, inputs and params (contracts/README.md)")
+    sup = body.get("supersedes")
+    if sup is not None:
+        try:
+            s = _run_row(conn, parse("r", sup))
+            if s["participant_id"] != part or s["workflow"] != wf:
+                problems.append("supersedes must name an earlier run of the same workflow for the same participant")
+        except NotFound:
+            problems.append("supersedes names no run")
+    if problems:
+        raise Invalid(problems)
+    old = _row(conn, "SELECT id FROM workflow_run WHERE idempotency_key=? ORDER BY attempt LIMIT 1", (key,))
+    if old:
+        raise Conflict("duplicate_idempotency_key", existing_run_id=fmt("r", old["id"]))
+    rid = _insert_run(conn, WORKER, wf, ver, body["runner"], part, ids, key, "auto", body["params"], bids,
+                      supersedes=parse("r", sup) if sup else None)
+    return run_dict(conn, _run_row(conn, rid))
+
+
+def update_run(conn, run_id, body):
+    allowed = {"state", "batch_job_id", "workflows_uri", "results_uri", "started", "ended", "detail_code"}
+    if not isinstance(body, dict) or not body or set(body) - allowed:
+        raise Invalid("body may carry " + ", ".join(sorted(allowed)) + " (at least one)")
+    problems, vals = [], {}
+    if "state" in body and body["state"] not in RUN_STATES:
+        problems.append("state must be a run state")
+    if "batch_job_id" in body and not (isinstance(body["batch_job_id"], str) and 0 < len(body["batch_job_id"]) <= 128):
+        problems.append("batch_job_id must be 1 to 128 characters")
+    for k in ("workflows_uri", "results_uri"):
+        if k in body and not _is("gcs_prefix", body[k]):
+            problems.append(f"{k} must be a gs:// prefix ending in /")
+    for k in ("started", "ended"):
+        if k in body:
+            vals[k] = _ts(body[k], k, problems)
+    if "detail_code" in body and not _is("detail_code", body["detail_code"]):
+        problems.append("detail_code must be a snake_case code")
+    if problems:
+        raise Invalid(problems)
+    r = _run_row(conn, run_id)
+    cur, new = r["state"], body.get("state", r["state"])
+    changes = {k: body[k] for k in ("batch_job_id", "workflows_uri", "results_uri", "detail_code") if k in body}
+    changes.update(vals)
+    if cur in FINAL_RUN_STATES:
+        if new == cur and all(r[k] == v for k, v in changes.items()):
+            return run_dict(conn, r)
+        raise Conflict(f"the run is {cur}; final states never change")
+    if new != cur:
+        if new == "cancelled":
+            if not r["cancel_requested"]:
+                raise Conflict("a run is cancelled only after a person asks for it in the LIMS")
+        elif (cur, new) not in RUN_MOVES:
+            raise Conflict(f"{cur} -> {new} is not allowed")
+    if ("workflows_uri" in changes or "results_uri" in changes) and cur != "queued":
+        for k in ("workflows_uri", "results_uri"):
+            if k in changes and changes[k] != r[k]:
+                raise Conflict(f"{k} can be set only while the run is queued")
+    if "batch_job_id" in changes and changes["batch_job_id"] != r["batch_job_id"] and not (
+            cur == "queued" or (cur, new) == ("queued", "running")):
+        raise Conflict("batch_job_id is set at launch")
+    changes["state"] = new
+    sets = ", ".join(f"{k}=?" for k in changes)
+    conn.execute(f"UPDATE workflow_run SET {sets} WHERE id=?", tuple(changes.values()) + (r["id"],))
+    _audit(conn, "workflow_run", fmt("r", r["id"]), "update", WORKER, before={k: r[k] for k in changes}, after=changes)
+    return run_dict(conn, _run_row(conn, r["id"]))
+
+
+def list_runs(conn, states=None, participant=None, workflow=None):
+    where, params = [], []
+    if states:
+        bad = [s for s in states if s not in RUN_STATES]
+        if bad:
+            raise Invalid("unknown run state: " + ", ".join(bad))
+        where.append("state IN (%s)" % ",".join("?" * len(states)))
+        params += list(states)
+    if participant:
+        where.append("participant_id=?")
+        params.append(participant)
+    if workflow:
+        where.append("workflow=?")
+        params.append(workflow)
+    sql = "SELECT * FROM workflow_run" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC"
+    return [run_dict(conn, r) for r in conn.execute(sql, params)]
+
+
+# ------------------------------------------------------------------ tasks
+
+def assignees(conn, roles):
+    names = set()
+    for role in roles:
+        if role == "admins":
+            q = "SELECT username FROM account WHERE active=1 AND role='admin'"
+        elif role == "confirmers":
+            q = "SELECT username FROM account WHERE active=1 AND role IN ('admin','user')"
+        else:
+            topic = role.split("_", 1)[1]
+            q = ("SELECT a.username FROM account a JOIN notification_subscription s ON s.username = a.username "
+                 f"WHERE a.active=1 AND s.topic='{topic}'")
+        names.update(r["username"] for r in conn.execute(q))
+    return sorted(names)
+
+
+def task_dict(conn, t):
+    subject = {"type": t["subject_type"], "id": int(t["subject_id"]) if t["subject_type"] == "library" else t["subject_id"]}
+    if t["subject_workflow"]:
+        subject["workflow"] = t["subject_workflow"]
+    return {"task_id": fmt("t", t["id"]), "kind": t["kind"], "subject": subject, "dedupe_key": t["dedupe_key"],
+            "state": t["state"], "assignees": assignees(conn, json.loads(t["assignee_roles"])), "created": t["created"],
+            "closed": t["closed"], "reminders_sent": t["reminders_sent"], "last_reminded_at": t["last_reminded_at"]}
+
+
+def _task_row(conn, task_id):
+    t = _row(conn, "SELECT * FROM task WHERE id=?", (task_id,))
+    if t is None:
+        raise NotFound("no such task")
+    return t
+
+
+def open_task(conn, body, actor=WORKER):
+    """(task dict, created?). At most one open task per dedupe key."""
+    need = {"kind", "subject", "dedupe_key", "assignee_roles"}
+    if not isinstance(body, dict) or set(body) != need:
+        raise Invalid("body must carry exactly " + ", ".join(sorted(need)))
+    problems = []
+    if body["kind"] not in TASK_KINDS:
+        problems.append("kind is not a task kind")
+    s = body["subject"]
+    if not isinstance(s, dict) or set(s) - {"type", "id", "workflow"} or s.get("type") not in SUBJECT_TYPES \
+            or not isinstance(s.get("id"), (str, int)) or isinstance(s.get("id"), bool) or str(s.get("id")) == "":
+        problems.append("subject must be {type, id, workflow?} with type one of " + ", ".join(SUBJECT_TYPES))
+    elif s.get("workflow") is not None and not _is("workflow", s["workflow"]):
+        problems.append("subject.workflow must be a workflow name")
+    if not _is("dedupe_key", body["dedupe_key"]):
+        problems.append("dedupe_key must match [a-z0-9_:.-]{3,128}")
+    roles = body["assignee_roles"]
+    if not isinstance(roles, list) or not roles or len(set(roles)) != len(roles) or any(r not in ASSIGNEE_ROLES for r in roles):
+        problems.append("assignee_roles must list distinct roles from " + ", ".join(ASSIGNEE_ROLES))
+    if problems:
+        raise Invalid(problems)
+    t = _row(conn, "SELECT * FROM task WHERE dedupe_key=? AND state='open'", (body["dedupe_key"],))
+    if t:
+        return task_dict(conn, t), False
+    cur = conn.execute("INSERT INTO task(kind, subject_type, subject_id, subject_workflow, dedupe_key, assignee_roles, created_by) "
+                       "VALUES (?,?,?,?,?,?,?)", (body["kind"], s["type"], str(s["id"]), s.get("workflow"),
+                                                  body["dedupe_key"], json.dumps(roles), actor))
+    _audit(conn, "task", fmt("t", cur.lastrowid), "insert", actor,
+           after={"kind": body["kind"], "subject": s, "dedupe_key": body["dedupe_key"]})
+    return task_dict(conn, _task_row(conn, cur.lastrowid)), True
+
+
+def update_task(conn, task_id, body, actor=WORKER):
+    allowed = {"state", "reminders_sent", "last_reminded_at"}
+    if not isinstance(body, dict) or not body or set(body) - allowed:
+        raise Invalid("body may carry state (closed), reminders_sent and last_reminded_at")
+    problems, changes = [], {}
+    if "state" in body:
+        if body["state"] != "closed":
+            problems.append("state can only be set to closed")
+    if "reminders_sent" in body:
+        v = body["reminders_sent"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            problems.append("reminders_sent must be a whole number")
+        changes["reminders_sent"] = v
+    if "last_reminded_at" in body:
+        changes["last_reminded_at"] = _ts(body["last_reminded_at"], "last_reminded_at", problems)
+    if problems:
+        raise Invalid(problems)
+    t = _task_row(conn, task_id)
+    if t["state"] == "closed":
+        if changes:
+            raise Conflict("the task is closed")
+        return task_dict(conn, t)
+    if body.get("state") == "closed":
+        changes.update(state="closed", closed=now(), closed_by=actor)
+    sets = ", ".join(f"{k}=?" for k in changes)
+    conn.execute(f"UPDATE task SET {sets} WHERE id=?", tuple(changes.values()) + (t["id"],))
+    _audit(conn, "task", fmt("t", t["id"]), "close" if "state" in changes else "update", actor,
+           before={k: t[k] for k in changes}, after=changes)
+    return task_dict(conn, _task_row(conn, t["id"]))
+
+
+def list_tasks(conn, state=None):
+    if state is not None and state not in ("open", "closed"):
+        raise Invalid("state must be open or closed")
+    sql, params = "SELECT * FROM task", ()
+    if state:
+        sql, params = sql + " WHERE state=?", (state,)
+    return [task_dict(conn, t) for t in conn.execute(sql + " ORDER BY id", params)]
+
+
+# ------------------------------------------------------------------ Slack notifications
+
+_FIELD_TYPES = {"delivery_id": "delivery_id", "run_id": "run_id", "task_id": "task_id", "participant": "participant",
+                "vendor_code": "vendor_code", "lims_number": "lims_number", "workflow": "workflow"}
+
+
+def _check_fields(tpl, fields):
+    problems = []
+    spec = tpl.get("fields") or {}
+    if not isinstance(fields, dict):
+        return ["fields must be an object"]
+    for k in sorted(set(fields) - set(spec)):
+        problems.append(f"fields.{k} is not a field of this template")
+    for k, f in spec.items():
+        if k not in fields:
+            problems.append(f"fields.{k} is required")
+            continue
+        v, t = fields[k], f["type"]
+        if t == "count":
+            ok = isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        elif t == "choice":
+            ok = isinstance(v, str) and v in f["choices"]
+        else:
+            ok = _is(_FIELD_TYPES[t], v)
+        if not ok:
+            problems.append(f"fields.{k} is not a valid {t}")
+    return problems
+
+
+def notification_dict(conn, n):
+    first = _row(conn, "SELECT slack_ts FROM notification WHERE thread_key=? AND state='sent' AND slack_ts IS NOT NULL "
+                       "AND id <> ? ORDER BY id LIMIT 1", (n["thread_key"], n["id"]))
+    return {"notification_id": fmt("n", n["id"]), "template": n["template"], "dedupe_key": n["dedupe_key"],
+            "state": n["state"], "mentions": json.loads(n["mentions_json"]), "thread_key": n["thread_key"],
+            "thread_ts": first["slack_ts"] if first else None, "slack_ts": n["slack_ts"], "link": n["link"]}
+
+
+def claim_notification(conn, body, base_url):
+    """(notification dict, created?). The worker posts to Slack only when created."""
+    need = {"template", "dedupe_key", "fields"}
+    if not isinstance(body, dict) or set(body) != need:
+        raise Invalid("body must carry exactly template, dedupe_key and fields")
+    tpl = templates()["templates"].get(body["template"]) if _is("template", body["template"]) else None
+    problems = [] if tpl else ["template is not in notification_templates.yaml"]
+    if not _is("dedupe_key", body["dedupe_key"]):
+        problems.append("dedupe_key must match [a-z0-9_:.-]{3,128}")
+    if tpl:
+        problems += _check_fields(tpl, body["fields"])
+    if problems:
+        raise Invalid(problems)
+    n = _row(conn, "SELECT * FROM notification WHERE dedupe_key=?", (body["dedupe_key"],))
+    if n:
+        return notification_dict(conn, n), False
+    fields = body["fields"]
+    users = set()
+    for role in tpl.get("mention") or []:
+        if role == "task_assignees":
+            t = _row(conn, "SELECT * FROM task WHERE id=?", (parse("t", fields["task_id"]),))
+            users.update(assignees(conn, json.loads(t["assignee_roles"])) if t else [])
+        else:
+            users.update(assignees(conn, [role]))
+    mentions = sorted({r["slack_user_id"] for r in conn.execute(
+        "SELECT slack_user_id FROM account WHERE active=1 AND slack_user_id IS NOT NULL AND username IN (%s)"
+        % ",".join("?" * len(users)), sorted(users))} if users else set())
+    mentions = [m for m in mentions if _is("slack_user", m)]
+    thread_key = tpl["thread"].format(**fields)
+    link = base_url.rstrip("/") + tpl["link"].format(**fields)
+    cur = conn.execute("INSERT INTO notification(template, dedupe_key, fields_json, mentions_json, thread_key, link) "
+                       "VALUES (?,?,?,?,?,?)", (body["template"], body["dedupe_key"], json.dumps(fields, sort_keys=True),
+                                                json.dumps(mentions), thread_key, link))
+    _audit(conn, "notification", fmt("n", cur.lastrowid), "insert", WORKER,
+           after={"template": body["template"], "dedupe_key": body["dedupe_key"]})
+    return notification_dict(conn, _row(conn, "SELECT * FROM notification WHERE id=?", (cur.lastrowid,))), True
+
+
+def report_notification(conn, notification_id, body):
+    if not isinstance(body, dict) or "state" not in body or set(body) - {"state", "slack_ts"}:
+        raise Invalid("body must be {state: sent | failed, slack_ts?}")
+    problems = []
+    if body["state"] not in ("sent", "failed"):
+        problems.append("state must be sent or failed")
+    if body.get("slack_ts") is not None and not _is("slack_ts", body["slack_ts"]):
+        problems.append("slack_ts must look like 1733670000.000100")
+    if body["state"] == "sent" and not body.get("slack_ts"):
+        problems.append("a sent notification needs its slack_ts")
+    if problems:
+        raise Invalid(problems)
+    n = _row(conn, "SELECT * FROM notification WHERE id=?", (notification_id,))
+    if n is None:
+        raise NotFound("no such notification")
+    if n["state"] == "sent":
+        if body["state"] == "sent" and body.get("slack_ts") == n["slack_ts"]:
+            return notification_dict(conn, n)
+        raise Conflict("the notification was already sent")
+    conn.execute("UPDATE notification SET state=?, slack_ts=?, updated_at=? WHERE id=?",
+                 (body["state"], body.get("slack_ts"), now(), n["id"]))
+    _audit(conn, "notification", fmt("n", n["id"]), "update", WORKER, before={"state": n["state"]}, after={"state": body["state"]})
+    return notification_dict(conn, _row(conn, "SELECT * FROM notification WHERE id=?", (n["id"],)))
+
+
+# ------------------------------------------------------------------ automation switches
+
+def automation_state(conn):
+    r = _row(conn, "SELECT * FROM automation_state WHERE id=1")
+    return {"paused": bool(r["paused"]), "max_concurrent_runs": r["max_concurrent_runs"], "updated_at": r["updated_at"]}
+
+
+# ================================================================== people's actions (browser session only)
+
+def _need_reason(reason):
+    reason = (reason or "").strip()
+    if not reason:
+        raise Invalid("a reason is required")
+    if len(reason) > 2000:
+        raise Invalid("the reason is longer than 2000 characters")
+    return reason
+
+
+def _bypass(conn, user, gate, subject_type, subject_id, reason, workflow=None):
+    cur = conn.execute("INSERT INTO bypass(gate, subject_type, subject_id, subject_workflow, username, reason) "
+                       "VALUES (?,?,?,?,?,?)", (gate, subject_type, str(subject_id), workflow, user, reason))
+    _audit(conn, "bypass", fmt("b", cur.lastrowid), "insert", user,
+           after={"gate": gate, "subject": f"{subject_type}:{subject_id}", "workflow": workflow}, reason=reason)
+    return fmt("b", cur.lastrowid)
+
+
+def _next_output_id(conn):
+    """The next unused SQ number. Output IDs are never reused (nomenclature v2.3); the counter row is updated first,
+    which takes the write lock, so concurrent confirmations queue."""
+    conn.execute("INSERT OR IGNORE INTO id_counter(name, value) VALUES ('output_sq', 0)")
+    while True:
+        conn.execute("UPDATE id_counter SET value = value + 1 WHERE name='output_sq'")
+        n = _row(conn, "SELECT value FROM id_counter WHERE name='output_sq'")["value"]
+        oid = f"SQ{n:05d}"
+        if _row(conn, "SELECT 1 FROM library WHERE output_id=?", (oid,)) is None:
+            return oid
+
+
+def _initials(conn, user):
+    r = _row(conn, "SELECT initials FROM account WHERE username=?", (user,))
+    return r["initials"] if r else None
+
+
+def source_material(conn, sample_id):
+    """What a library was made from (decision W5): walk up from the LIB record past LIB and CDN steps."""
+    s = _row(conn, "SELECT sample_id, material_code, parent_id FROM sample WHERE sample_id=?", (sample_id,))
+    while s is not None and s["material_code"] in ("LIB", "CDN") and s["parent_id"]:
+        s = _row(conn, "SELECT sample_id, material_code, parent_id FROM sample WHERE sample_id=?", (s["parent_id"],))
+    return s["material_code"] if s else None
+
+
+def specimen_role(conn, tube):
+    """T or N from the tube's specimen (decision W2), with per-cohort additions (AML blood is tumor)."""
+    cfg = current_app.config
+    tumor = set(cfg.get("TUMOR_SPECIMENS", ())) | set(cfg.get("TUMOR_SPECIMENS_BY_COHORT", {}).get(tube["cohort_code"], ()))
+    return "T" if tube["specimen_code"] in tumor else "N"
+
+
+def type_disagreements(conn, tube, lt):
+    """Why this tube does not suit this library type: what the library was made from, and tumor or normal."""
+    out = []
+    src = source_material(conn, tube["sample_id"])
+    if src not in lt["source_materials"]:
+        out.append(f"{lt['code']} sequences {' or '.join(lt['source_materials'])}, but tube {format_serial(tube['serial'])} "
+                   f"comes from {src}")
+    role = specimen_role(conn, tube)
+    if role != lt["role"]:
+        out.append(f"{lt['code']} is a {'tumor' if lt['role'] == 'T' else 'normal'} type, but tube "
+                   f"{format_serial(tube['serial'])} is from a {'tumor' if role == 'T' else 'normal'} specimen ({tube['specimen_code']})")
+    return out
+
+
+def _lib_in_use(conn, sample_id, except_id=None):
+    return _row(conn, "SELECT id FROM library WHERE sample_id=? AND state NOT IN ('withdrawn','proposed') AND id <> ?",
+                (sample_id, except_id or 0)) is not None
+
+
+def _lib_record(conn, tube, lt, user, facility, note):
+    """(LIB sample ID, made_by). A LIB tube is the library itself (made in-house); any other tube gets a LIB record
+    derived from it, held by the facility that makes the library (decision W5)."""
+    if tube["material_code"] == "LIB":
+        return tube["sample_id"], "igi"
+    stamp = now()
+    payload = {"parent_id": tube["sample_id"], "fraction": tube["fraction_code"], "material": "LIB", "count": 1,
+               "created_by": _initials(conn, user), "created_datetime": stamp[:16], "status": "Shipped",
+               "quantity": None, "unit": "NA", "freezer": "NA", "rack": "NA", "box": "NA", "position": "NA",
+               "sop_code": "NA", "biobank_source": tube["biobank_source"] or "IH",
+               "notes": f"{lt['code']} library made by {facility}. {note}".strip()}
+    try:
+        made, violations = svc.create_samples(conn, payload)
+    except ValueError as e:
+        raise Invalid(f"cannot record the library for tube {format_serial(tube['serial'])}: {e}")
+    if violations and all(v.startswith("Parent status is") for v in violations):
+        # the extract is often used up making the library; that is no reason to refuse the record
+        made, violations = svc.create_samples(conn, payload, force=True,
+                                              reason=f"library record for an extract used up at {facility}")
+    elif violations:
+        raise Invalid(f"cannot record a library made from tube {format_serial(tube['serial'])}: " + "; ".join(violations))
+    return made[0], "facility"
+
+
+def submit_libraries(conn, user, facility, libraries, submission=None, custody=True):
+    """Record tubes sent for sequencing (decision W3). `libraries`: [{lims_number, library_type, reason?,
+    facility_library_name?}]. lims_number is the tube handed over: a LIB tube (made in-house) or the tube the facility
+    makes the library from. Each library gets a LIB record, an output ID and state submitted. A tube that does not suit
+    the type (what it was made from, tumor or normal) needs a reason. Returns the libraries."""
+    facility = (facility or "").strip()
+    problems = []
+    if not facility or len(facility) > 64:
+        problems.append("name the facility the tubes go to, e.g. HTSF")
+    submission = (submission or "").strip() or None
+    if submission and len(submission) > 64:
+        problems.append("the submission code is longer than 64 characters")
+    if not isinstance(libraries, list) or not libraries:
+        problems.append("list at least one library")
+        libraries = []
+    types, plan, lib_tubes = library_types(), [], set()
+    for i, lib in enumerate(libraries):
+        q = f"library {i + 1}"
+        if not isinstance(lib, dict):
+            problems.append(f"{q} must be an object")
+            continue
+        ln = str(lib.get("lims_number") or "").strip()
+        tube = _tube_by_number(conn, ln.zfill(6)) if ln.isdigit() and len(ln) <= 6 else None
+        lt = types.get(lib.get("library_type"))
+        if tube is None or tube["deleted_at"]:
+            problems.append(f"{q}: LIMS number {lib.get('lims_number')!r} names no tube")
+        if lt is None:
+            problems.append(f"{q}: choose a library type")
+        reason = (lib.get("reason") or "").strip()
+        why = type_disagreements(conn, tube, lt) if tube is not None and lt is not None else []
+        if why and not reason:
+            problems.append(f"{q}: " + "; ".join(why) + ". Give a reason to submit it anyway")
+        if tube is not None and tube["material_code"] == "LIB":
+            if tube["sample_id"] in lib_tubes or _lib_in_use(conn, tube["sample_id"]):
+                problems.append(f"{q}: LIB tube {format_serial(tube['serial'])} already holds a library; a second library "
+                                "from the same tube is a new LIB tube")
+            lib_tubes.add(tube["sample_id"])
+        name = (lib.get("facility_library_name") or "").strip() or None
+        plan.append((tube, lt, why, reason, name))
+    if problems:
+        raise Invalid(problems)
+    stamp, out, handed = now(), [], {}
+    for tube, lt, why, reason, name in plan:
+        note = f"Submission {submission}." if submission else ""
+        lib_sid, made_by = _lib_record(conn, tube, lt, user, facility, note)
+        oid = _next_output_id(conn)
+        cur = conn.execute(
+            "INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, made_by, facility, submission_code, "
+            "facility_library_name, submitted_by, submitted_at, association_disagreement) VALUES (?,?,?,'submitted',?,?,?,?,?,?,?,?)",
+            (lib_sid, lt["code"], oid, stamp, made_by, facility, submission, name, user, stamp, 1 if why else 0))
+        lid = cur.lastrowid
+        _audit(conn, "library", lid, "submit", user, after={"state": "submitted", "library_type": lt["code"], "output_id": oid,
+                                                           "made_by": made_by, "facility": facility, "submission": submission})
+        if why:
+            _bypass(conn, user, "association_check", "library", lid, reason)
+        handed.setdefault(tube["sample_id"], []).append(f"{lt['code']} ({oid})")
+        out.append(lid)
+    if custody:
+        initials = _initials(conn, user)
+        for sample_id, what in handed.items():
+            cur = conn.execute(
+                "INSERT INTO custody_event(sample_id, event_datetime, from_party, to_party, purpose, initials, notes, recorded_by) "
+                "VALUES (?,?,?,?,?,?,?,?)", (sample_id, stamp[:16], "IGI", facility, "SEQ", initials,
+                                             (f"Submission {submission}: " if submission else "Sequencing: ") + ", ".join(what), user))
+            _audit(conn, "custody_event", cur.lastrowid, "insert", user,
+                   after={"sample_id": sample_id, "to_party": facility, "purpose": "SEQ"})
+    return [library_dict(conn, _library_row(conn, lid)) for lid in out]
+
+
+def canonical_name(sample_id, tag, output_id, incoming_path):
+    """Nomenclature v2.3 Section 6: <sample ID>_<tag>_<output ID>, then whatever the run added. When the vendor's name
+    carries the output ID, what follows it is the run's part; otherwise the whole original name is kept after an
+    underscore, so read numbers and lanes survive (decision W1: objects keep their original names; this is the
+    name a runner may stage them under)."""
+    base = incoming_path.rsplit("/", 1)[-1]
+    rest = base[base.index(output_id) + len(output_id):] if output_id in base else "_" + base
+    return f"{sample_id}_{tag}_{output_id}{rest}"
+
+
+def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
+    """A person's confirmation of a whole delivery: which library each group of reads files belongs to.
+    `libraries`: [{library_id?, files: [incoming_path], lims_number?, library_type?, output_id?, reason?}].
+    A library_id of a submitted library (proposed here or still waiting) keeps its LIB record, type and output ID.
+    Without one, or for the worker's proposal of a new library, lims_number and library_type say what it is: the LIMS
+    records the LIB (decision W5) and issues an output ID; a tube that does not suit the type needs a reason.
+    `ignored`: reads files that belong to no library. Returns {delivery, libraries, tasks}."""
+    d = _delivery_row(conn, delivery_id)
+    if d["state"] != "awaiting_association":
+        raise Conflict("the delivery is not ready to confirm" if d["state"] != "associated" else "the delivery is already confirmed")
+    files = {f["incoming_path"]: f for f in conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],))}
+    if not isinstance(libraries, list) or not libraries:
+        raise Invalid("confirm at least one library")
+    problems, used, plan, kept, out_ids = [], set(), [], set(), set()
+    types = library_types()
+    for i, lib in enumerate(libraries):
+        q = f"library {i + 1}"
+        if not isinstance(lib, dict):
+            problems.append(f"{q} must be an object")
+            continue
+        fl = lib.get("files") or []
+        if not isinstance(fl, list) or not fl:
+            problems.append(f"{q} has no files")
+            fl = []
+        for path in fl:
+            if path not in files:
+                problems.append(f"{q}: {path!r} is not in this delivery")
+            elif path in used:
+                problems.append(f"{q}: {path!r} is in two libraries")
+            elif not files[path]["is_reads"]:
+                problems.append(f"{q}: {path!r} is not reads")
+            used.add(path)
+        ln = str(lib.get("lims_number") or "").strip() or None
+        ltype = lib.get("library_type") or None
+        row = None
+        if lib.get("library_id") is not None:
+            row = _row(conn, "SELECT * FROM library WHERE id=?", (lib["library_id"],)) if isinstance(lib["library_id"], int) else None
+            usable = row is not None and (row["state"] == "submitted" or
+                                          (row["state"] == "proposed" and row["delivery_id"] == d["id"]))
+            if not usable or row["id"] in kept:
+                problems.append(f"{q}: library {lib['library_id']} is not open for this delivery")
+                row = None
+            else:
+                kept.add(row["id"])
+        if row is not None and row["submitted_at"]:            # a submitted library: fixed tube, type and output ID
+            problems += [f"{q}: {x}" for x in _matches_submitted(conn, row, ln, ltype)]
+            plan.append({"files": fl, "row": row, "submitted": True})
+            continue
+        tube = _tube_by_number(conn, ln.zfill(6)) if ln and ln.isdigit() and len(ln) <= 6 else None
+        if tube is None and row is not None and not ln and row["sample_id"]:
+            tube = _row(conn, "SELECT * FROM sample WHERE sample_id=?", (row["sample_id"],))
+        lt = types.get(ltype or (row["library_type"] if row is not None else None))
+        if tube is None or tube["deleted_at"]:
+            problems.append(f"{q}: give the LIMS number of the tube sequenced")
+        if lt is None:
+            problems.append(f"{q}: choose a library type")
+        if tube is not None and tube["material_code"] == "LIB" and _lib_in_use(conn, tube["sample_id"]):
+            problems.append(f"{q}: LIB tube {format_serial(tube['serial'])} already holds a library")
+        reason = (lib.get("reason") or "").strip()
+        why = type_disagreements(conn, tube, lt) if tube is not None and lt is not None else []
+        if why and not reason:
+            problems.append(f"{q}: " + "; ".join(why) + ". Give a reason to confirm it anyway")
+        oid = lib.get("output_id") or (row["output_id"] if row is not None else None)
+        if oid is not None:
+            if not _is("output_id", oid):
+                problems.append(f"{q}: output ID {oid!r} must look like SQ00012")
+            elif oid in out_ids or _row(conn, "SELECT 1 FROM library WHERE output_id=? AND state <> 'proposed'", (oid,)):
+                problems.append(f"{q}: output ID {oid} is already used; output IDs are never reused")
+            out_ids.add(oid)
+        plan.append({"files": fl, "row": row, "submitted": False, "tube": tube, "lt": lt, "oid": oid, "why": why,
+                     "reason": reason})
+    ignored = list(ignored or [])
+    for path in ignored:
+        if path not in files:
+            problems.append(f"ignored file {path!r} is not in this delivery")
+        elif path in used:
+            problems.append(f"{path!r} is both in a library and ignored")
+    unplaced = [p for p, f in files.items() if f["is_reads"] and p not in used and p not in ignored]
+    if unplaced:
+        problems.append(f"{len(unplaced)} reads file(s) belong to no library and are not marked ignored")
+    if any(f["state"] != "promoted" for f in files.values()):
+        problems.append("every file must be promoted first")
+    for path in used:
+        uri = files[path]["data_uri"] if path in files else None
+        other = _row(conn, "SELECT s.serial FROM data_file f JOIN sample s USING(sample_id) WHERE f.uri=? "
+                           "AND f.deleted_at IS NULL", (uri,)) if uri else None
+        if other:
+            problems.append(f"{path!r} is already linked to tube {format_serial(other['serial'])}")
+    if problems:
+        raise Invalid(problems)
+
+    stamp = now()
+    _release_proposals(conn, d["id"], user, keep=kept)
+    conn.execute("UPDATE delivery_file SET library_id=NULL WHERE delivery_id=?", (d["id"],))
+    codes = {(r["category"], r["code"]) for r in conn.execute(
+        "SELECT category, code FROM code_list WHERE category IN ('assay','platform') AND active=1")}
+    done, tasks = [], []
+    for p in plan:
+        if p["submitted"]:
+            lib = p["row"]
+            conn.execute("UPDATE library SET state='confirmed', delivery_id=?, state_changed_at=?, confirmed_by=?, confirmed_at=? "
+                         "WHERE id=?", (d["id"], stamp, user, stamp, lib["id"]))
+            lid, lt, oid, lib_sid = lib["id"], types[lib["library_type"]], lib["output_id"], lib["sample_id"]
+            _audit(conn, "library", lid, "confirm", user, before={"state": lib["state"]},
+                   after={"state": "confirmed", "delivery": fmt("d", d["id"])})
+        else:
+            lt, tube = p["lt"], p["tube"]
+            lib_sid, made_by = _lib_record(conn, tube, lt, user, d["vendor_code"], f"Found in delivery {fmt('d', d['id'])}.")
+            oid = p["oid"] or _next_output_id(conn)
+            vals = (lib_sid, lt["code"], oid, stamp, made_by, d["vendor_code"], user, stamp, 1 if p["why"] else 0)
+            if p["row"] is not None:
+                lid = p["row"]["id"]
+                conn.execute("UPDATE library SET sample_id=?, library_type=?, output_id=?, state='confirmed', state_changed_at=?, "
+                             "made_by=?, facility=?, confirmed_by=?, confirmed_at=?, association_disagreement=? WHERE id=?",
+                             vals + (lid,))
+            else:
+                lid = conn.execute("INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, made_by, "
+                                   "facility, confirmed_by, confirmed_at, association_disagreement, delivery_id) "
+                                   "VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?)", vals + (d["id"],)).lastrowid
+            _audit(conn, "library", lid, "confirm", user,
+                   after={"state": "confirmed", "lims_number": format_serial(tube["serial"]), "library_type": lt["code"],
+                          "output_id": oid, "made_by": made_by, "submitted": False})
+            if p["why"]:
+                _bypass(conn, user, "association_check", "library", lid, p["reason"])
+        assay = lt["assay"] if ("assay", lt["assay"]) in codes else None
+        platform = lt["platform"] if ("platform", lt["platform"]) in codes else None
+        for path in p["files"]:
+            f = files[path]
+            conn.execute("UPDATE delivery_file SET library_id=?, canonical_name=?, ignored=0 WHERE id=?",
+                         (lid, canonical_name(lib_sid, lt["tag"], oid, path), f["id"]))
+            cur = conn.execute("INSERT INTO data_file(sample_id, uri, assay_code, platform_code, checksum_md5, notes, "
+                               "library_id, recorded_by) VALUES (?,?,?,?,?,?,?,?)",
+                               (lib_sid, f["data_uri"], assay, platform, f["computed_md5"] or f["vendor_md5"],
+                                f"Delivery {fmt('d', d['id'])}, library L{lid} ({oid}), {lt['code']}"
+                                + ("" if f["computed_md5"] else " (checksum from the vendor; not verified)"), lid, user))
+            _audit(conn, "data_file", cur.lastrowid, "insert", user,
+                   after={"library_id": lid, "delivery": fmt("d", d["id"]), "md5": f["computed_md5"]})
+        done.append(lid)
+        part = _participant_of(conn, lib_sid)
+        dup = _row(conn, "SELECT count(*) AS n FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE "
+                         "s.participant_id=? AND l.library_type=? AND l.state NOT IN ('submitted','proposed','withdrawn')",
+                   (part, lt["code"]))["n"]
+        if dup > 1:
+            t, created = open_task(conn, {"kind": "duplicate_library_type", "subject": {"type": "participant", "id": part},
+                                          "dedupe_key": f"duplicate_library_type:{part.lower()}:{lt['code']}",
+                                          "assignee_roles": ["confirmers"]}, user)
+            if created:
+                tasks.append(t["task_id"])
+    for path in ignored:
+        conn.execute("UPDATE delivery_file SET ignored=1 WHERE delivery_id=? AND incoming_path=?", (d["id"], path))
+    conn.execute("UPDATE delivery SET state='associated', confirmed_by=?, confirmed_at=? WHERE id=?", (user, stamp, d["id"]))
+    _audit(conn, "delivery", fmt("d", d["id"]), "confirm", user, before={"state": d["state"]},
+           after={"state": "associated", "libraries": done, "ignored_files": len(ignored)})
+    return {"delivery": delivery_dict(conn, _delivery_row(conn, d["id"])), "libraries": done, "tasks": tasks}
+
+
+def close_unverified(conn, delivery_id, user, reason):
+    """Delivery-verification bypass: the worker promotes the files present and the delivery is flagged unverified."""
+    reason = _need_reason(reason)
+    d = _delivery_row(conn, delivery_id)
+    if d["state"] not in ("receiving", "incomplete"):
+        raise Conflict("only a delivery that is still receiving or incomplete can be closed without verification")
+    if d["unverified"]:
+        raise Conflict("the delivery is already closed")
+    bid = _bypass(conn, user, "delivery_verification", "delivery", fmt("d", d["id"]), reason)
+    conn.execute("UPDATE delivery SET unverified=1, closed_by=? WHERE id=?", (user, d["id"]))
+    _audit(conn, "delivery", fmt("d", d["id"]), "close", user, before={"unverified": False},
+           after={"unverified": True, "bypass": bid}, reason=reason)
+    return delivery_dict(conn, _delivery_row(conn, d["id"]))
+
+
+def withdraw_library(conn, library_id, user, reason):
+    """Undo an association: no future run uses the library, past runs are flagged, its data_file rows are removed
+    (soft delete). Objects in the data bucket are never touched."""
+    reason = _need_reason(reason)
+    lib = _library_row(conn, library_id)
+    if lib["state"] in ("proposed", "withdrawn"):
+        raise Conflict(f"a {lib['state']} library cannot be withdrawn")
+    conn.execute("UPDATE library SET withdrawn_reason=? WHERE id=?", (reason, lib["id"]))
+    _move_library(conn, lib, "withdrawn", user, reason=reason)
+    stamp = now()
+    for f in conn.execute("SELECT id FROM data_file WHERE library_id=? AND deleted_at IS NULL", (lib["id"],)).fetchall():
+        conn.execute("UPDATE data_file SET deleted_at=? WHERE id=?", (stamp, f["id"]))
+        _audit(conn, "data_file", f["id"], "delete", user, reason=f"library L{lib['id']} withdrawn: {reason}")
+    return library_dict(conn, _library_row(conn, lib["id"]))
+
+
+def bypass_library_gate(conn, library_id, user, gate, reason):
+    """QC-status or same-person bypass for a blocked library. The recorded result is unchanged; once every failing
+    check is bypassed the library becomes eligible."""
+    reason = _need_reason(reason)
+    if gate not in ("qc_status", "same_person"):
+        raise Invalid("gate must be qc_status or same_person")
+    lib = _library_row(conn, library_id)
+    if lib["state"] != "blocked":
+        raise Conflict("only a blocked library can be admitted by a bypass")
+    qc_ok, id_ok = gate_status(conn, lib)
+    if (gate == "qc_status" and qc_ok) or (gate == "same_person" and id_ok):
+        raise Invalid("that check is not failing; there is nothing to bypass")
+    bid = _bypass(conn, user, gate, "library", lib["id"], reason)
+    qc_ok, id_ok = gate_status(conn, lib)
+    if qc_ok and id_ok:
+        _move_library(conn, lib, "eligible", user, reason=reason, extra_after={"bypass": bid})
+    return library_dict(conn, _library_row(conn, lib["id"]))
+
+
+def set_paused(conn, user, paused, reason=None):
+    r = _row(conn, "SELECT * FROM automation_state WHERE id=1")
+    if bool(r["paused"]) != bool(paused):
+        conn.execute("UPDATE automation_state SET paused=?, updated_at=?, updated_by=? WHERE id=1", (1 if paused else 0, now(), user))
+        _audit(conn, "automation_state", 1, "update", user, before={"paused": bool(r["paused"])}, after={"paused": bool(paused)},
+               reason=(reason or "").strip() or None)
+    return automation_state(conn)
+
+
+def set_max_concurrent_runs(conn, user, value):
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+        raise Invalid("max_concurrent_runs must be a whole number, or empty to use the configured limit")
+    r = _row(conn, "SELECT * FROM automation_state WHERE id=1")
+    if r["max_concurrent_runs"] != value:
+        conn.execute("UPDATE automation_state SET max_concurrent_runs=?, updated_at=?, updated_by=? WHERE id=1", (value, now(), user))
+        _audit(conn, "automation_state", 1, "update", user, before={"max_concurrent_runs": r["max_concurrent_runs"]},
+               after={"max_concurrent_runs": value})
+    return automation_state(conn)
+
+
+def launch_run(conn, user, participant, workflow, reason, library_ids=None):
+    """Launch-conditions bypass: a person starts a workflow on the participant's usable libraries (one per type).
+    The run is queued; the worker launches it on its next tick."""
+    reason = _need_reason(reason)
+    wfs = workflow_config()["workflows"]
+    if workflow not in wfs:
+        raise Invalid("no such workflow")
+    if _row(conn, "SELECT 1 FROM participant WHERE participant_id=? AND deleted_at IS NULL", (participant,)) is None:
+        raise NotFound("no such participant")
+    states = _input_states(workflow)
+    libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
+                        "AND l.state IN (%s) ORDER BY l.id" % ",".join("?" * len(states)), (participant,) + states).fetchall()
+    if library_ids:
+        chosen = [l for l in libs if l["id"] in set(library_ids)]
+        missing = set(library_ids) - {l["id"] for l in chosen}
+        if missing:
+            raise Invalid("not usable for this workflow: " + ", ".join(f"L{x}" for x in sorted(missing)))
+        libs = chosen
+    if not libs:
+        raise Invalid(f"{participant} has no {' or '.join(states)} libraries")
+    by_type = {}
+    for l in libs:
+        by_type.setdefault(l["library_type"], []).append(l["id"])
+    dups = {t: ids for t, ids in by_type.items() if len(ids) > 1}
+    if dups:
+        raise Invalid("choose one library per type: " + "; ".join(f"{t}: " + ", ".join(f"L{i}" for i in ids)
+                                                                   for t, ids in sorted(dups.items())))
+    ids = [l["id"] for l in libs]
+    wf = wfs[workflow]
+    key = idempotency_key(workflow, wf["version"], ids, {})
+    old = _row(conn, "SELECT id FROM workflow_run WHERE idempotency_key=? ORDER BY attempt DESC LIMIT 1", (key,))
+    if old:
+        raise Conflict(f"run {fmt('r', old['id'])} already used these libraries; retry it instead",
+                       existing_run_id=fmt("r", old["id"]))
+    bid = _bypass(conn, user, "launch_conditions", "participant", participant, reason, workflow=workflow)
+    input_bypasses = [fmt("b", b["id"]) for lid in ids for b in _library_bypasses(conn, lid)]
+    prev = _row(conn, "SELECT id FROM workflow_run WHERE participant_id=? AND workflow=? ORDER BY id DESC LIMIT 1",
+                (participant, workflow))
+    rid = _insert_run(conn, user, workflow, wf["version"], wf["runner"], participant, ids, key, "manual", {},
+                      sorted(set(input_bypasses)) + [bid], supersedes=prev["id"] if prev else None)
+    return run_dict(conn, _run_row(conn, rid))
+
+
+def retry_run(conn, run_id, user):
+    """The next attempt of a failed or cancelled run: same inputs, same key."""
+    r = _run_row(conn, run_id)
+    if r["state"] not in ("failed", "cancelled"):
+        raise Conflict("only a failed or cancelled run can be retried")
+    newest = _row(conn, "SELECT max(attempt) AS a FROM workflow_run WHERE idempotency_key=?", (r["idempotency_key"],))["a"]
+    if newest != r["attempt"]:
+        raise Conflict("a later attempt of this run exists")
+    ids = [x["library_id"] for x in conn.execute("SELECT library_id FROM workflow_run_input WHERE run_id=?", (r["id"],))]
+    bad = [f"L{x['id']} is {x['state']}" for x in conn.execute(
+        "SELECT id, state FROM library WHERE id IN (%s)" % ",".join("?" * len(ids)), ids) if x["state"] in ("withdrawn", "blocked")]
+    if bad:
+        raise Conflict("an input can no longer be used: " + ", ".join(bad))
+    rid = _insert_run(conn, user, r["workflow"], r["version"], r["runner"], r["participant_id"], ids, r["idempotency_key"],
+                      "retry", json.loads(r["params_json"]), json.loads(r["bypass_ids_json"]), supersedes=r["supersedes"],
+                      attempt=r["attempt"] + 1)
+    return run_dict(conn, _run_row(conn, rid))
+
+
+def cancel_run(conn, run_id, user, reason=None):
+    """Asks the worker to stop the run; the worker cancels the Batch job and records the state."""
+    r = _run_row(conn, run_id)
+    if r["state"] not in ("queued", "running"):
+        raise Conflict("the run has already finished")
+    if not r["cancel_requested"]:
+        conn.execute("UPDATE workflow_run SET cancel_requested=1 WHERE id=?", (r["id"],))
+        _audit(conn, "workflow_run", fmt("r", r["id"]), "update", user, before={"cancel_requested": False},
+               after={"cancel_requested": True}, reason=(reason or "").strip() or None)
+    return run_dict(conn, _run_row(conn, r["id"]))
+
+
+def close_task(conn, task_id, user, reason=None):
+    """A person closes a task they have dealt with."""
+    t = _task_row(conn, task_id)
+    if t["state"] == "closed":
+        return task_dict(conn, t)
+    return update_task(conn, task_id, {"state": "closed"}, actor=user)

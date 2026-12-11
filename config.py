@@ -100,6 +100,8 @@ ASSAY_LABELS = {"WES": "DNA_WES", "WGS": "DNA_WGS", "RSQ": "bulkRNA", "SCR": "sc
                 "TCR": "bulkTCR", "IPX": "immunopeptidome"}
 PLATFORM_LABELS = {"ILM": "Illumina", "ONT": "ONT", "10X": "10XGEX", "PAC": "PacBio", "MS": "MS"}
 TUMOR_SPECIMENS = ["PF", "TU", "LN", "BM"]       # source "tumor"; anything else is "normal"
+# Cohorts where more specimens are tumor (decision W2: tumor or normal comes from the tube's specimen).
+TUMOR_SPECIMENS_BY_COHORT = {"AM": ["PB", "BM"]}   # AML: blood and marrow carry the leukemia
 TCELL_FRACTIONS = ["TTC", "CD4", "CD8"]          # adds "_Tcell" to the source
 
 # ---------------------------------------------------------------------------
