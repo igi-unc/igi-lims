@@ -55,6 +55,7 @@
       if (!lims.value) lims.value = opt.getAttribute("data-lims") || "";
       if (!type.value) type.value = opt.getAttribute("data-type") || "";
     }
+    tr.classList.toggle("qd-changed", sel.value !== (tr.getAttribute("data-guess") || ""));
     var part = opt.getAttribute("data-participant");
     tr.querySelector(".qd-part").textContent =
       sel.value === "ignore" ? "—" : (sel.value === "new" ? "from the tube" : (part || "—"));
@@ -70,7 +71,7 @@
     if (!btn) return;
     btn.addEventListener("click", function () {
       var box = card.querySelector(".qd-problems");
-      var byKey = {}, order = [], ignored = [], local = [];
+      var byKey = {}, order = [], ignored = [], local = [], changed = [], labels = {};
       card.querySelectorAll("tr.qd-set").forEach(function (tr, i) {
         var files = JSON.parse(tr.getAttribute("data-files"));
         var name = files.map(function (f) { return f.split("/").pop(); }).join(" + ");
@@ -86,11 +87,12 @@
           else lib.lims_number = ("000000" + lims).slice(-6);
           if (!type) local.push(name + ": choose a library type.");
           else lib.library_type = type;
-          var why = tr.querySelector(".qd-why").value.trim();
-          if (why) lib.reason = why;
         }
+        var why = tr.querySelector(".qd-why").value.trim();
+        if (why) lib.reason = why;
+        if (v !== (tr.getAttribute("data-guess") || "")) changed.push(name);
         var key = lib.library_id ? "lib:" + lib.library_id : "new:" + lib.lims_number + "|" + lib.library_type;
-        if (!byKey[key]) { byKey[key] = lib; lib.files = []; order.push(key); }
+        if (!byKey[key]) { byKey[key] = lib; lib.files = []; order.push(key); labels[key] = isNew ? "new " + (lib.library_type || "") + " library, tube " + (lib.lims_number || "?") : opt.text.replace(/ \(.*\)$/, ""); }
         else if (lib.reason && !byKey[key].reason) byKey[key].reason = lib.reason;
         byKey[key].files.push.apply(byKey[key].files, files);
       });
@@ -99,8 +101,18 @@
       if (local.length) { show(box, local); return; }
       box.hidden = true;
       var id = card.getAttribute("data-delivery");
+      var summary = ["Confirm delivery " + id + ": " + libraries.length + " librar" + (libraries.length === 1 ? "y" : "ies") +
+                     (ignored.length ? ", " + ignored.length + " file(s) ignored" : "") + "?", ""];
+      order.forEach(function (k) { summary.push(labels[k] + "  \u2190  " + byKey[k].files.length + " file(s)"); });
+      if (changed.length) {
+        summary.push("", "You changed " + changed.length + " row(s) from the worker's proposal:");
+        changed.slice(0, 10).forEach(function (n) { summary.push("  " + n); });
+        if (changed.length > 10) summary.push("  ...");
+      }
+      if (!window.confirm(summary.join("\n"))) return;
       btn.disabled = true;
-      post("/deliveries/" + id + "/confirm", {libraries: libraries, ignored: ignored}).then(function (res) {
+      post("/deliveries/" + id + "/confirm", {libraries: libraries, ignored: ignored,
+                                               proposals: card.getAttribute("data-proposals")}).then(function (res) {
         btn.disabled = false;
         if (res.ok) done("Delivery " + id + " confirmed: " + libraries.length + " librar" + (libraries.length === 1 ? "y" : "ies") + ".");
         else show(box, problems(res));

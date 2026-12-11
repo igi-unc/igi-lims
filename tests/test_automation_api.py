@@ -495,3 +495,44 @@ def test_aml_blood_is_tumor(app):
         assert specimen_role(None, {"specimen_code": "PB", "cohort_code": "AM"}) == "T"
         assert specimen_role(None, {"specimen_code": "PB", "cohort_code": "MP"}) == "N"
         assert specimen_role(None, {"specimen_code": "TU", "cohort_code": "MP"}) == "T"
+
+
+def test_a_confirmation_from_an_outdated_page_is_refused(app, worker, client, tubes):
+    ids = ready_delivery(worker, tubes)
+    login(client, "bob")
+    token = client.get("/queue/data.json").get_json()["deliveries"][0]["proposals"]
+    assert f'data-proposals="{token}"' in client.get("/queue/").get_data(as_text=True)
+    # the worker proposes again (a sample sheet arrived) while the page is open
+    r = worker.put("/api/deliveries/d-0001/proposals", headers=TOKEN, json={"proposals": [
+        {"files": [f"batch-1/{READS[0]}", f"batch-1/{READS[1]}"], "lims_number": tubes["DNA"], "library_type": "ad-wes-tumor",
+         "output_id": "SQ00012", "evidence": "output_id"},
+        {"files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"], "lims_number": tubes["RNA"], "library_type": "ar-rna-tumor",
+         "evidence": "lims_number"}]})
+    assert r.status_code == 200
+    ids = [lib["library_id"] for lib in r.get_json()["libraries"]]
+    stale = confirm(client, tubes, ids, proposals=token)
+    assert stale.status_code == 409 and "reload the page" in json.dumps(stale.get_json())
+    fresh = client.get("/queue/data.json").get_json()["deliveries"][0]["proposals"]
+    assert fresh != token and confirm(client, tubes, ids, proposals=fresh).status_code == 200
+
+
+def test_files_that_do_not_fit_their_library_need_a_reason(app, worker, client, tubes):
+    ids = ready_delivery(worker, tubes)
+    login(client, "bob")
+    everything = [f"batch-1/{n}" for n in READS]
+    libs = [{"library_id": ids[1], "files": everything, "lims_number": tubes["RNA"], "library_type": "ar-rna-tumor"}]
+    r = confirm(client, tubes, ids, libraries=libs)
+    assert r.status_code == 400
+    msg = json.dumps(r.get_json())
+    assert "differently named read sets" in msg and "matched exactly" in msg and "SQ00012" in msg
+    libs = [{"library_id": ids[0], "files": everything[:2], "lims_number": tubes["DNA"],
+             "library_type": "ad-hifi-wgs-tumor"}]
+    r = confirm(client, tubes, ids, libraries=libs, ignored=everything[2:])
+    assert r.status_code == 400 and "does not deliver fastq files" in json.dumps(r.get_json())
+    libs = [{"library_id": ids[1], "files": everything, "lims_number": tubes["RNA"], "library_type": "ar-rna-tumor",
+             "reason": "one library run under two names; the vendor confirmed by email"}]
+    r = confirm(client, tubes, ids, libraries=libs)
+    assert r.status_code == 200, r.get_json()
+    with app.app_context():
+        a = get_db().execute("SELECT * FROM audit_log WHERE table_name='library' AND action='confirm' AND reason IS NOT NULL").fetchone()
+        assert "vendor confirmed" in a["reason"] and "doubts" in a["after_json"]

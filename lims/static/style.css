@@ -180,6 +180,8 @@ a.tile.pd-link:hover { text-decoration:none; border-color:var(--accent); }
 .qd-new[hidden] { display:none; }
 .qd-new label { font-size:12px; }
 .qd-reason input { width:260px; }
+.qd-files tr.qd-changed td { background:#fff6d6; }
+.qd-files tr.qd-changed td:first-child { box-shadow: inset 3px 0 0 #d9a400; }
 form.qinline { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .qd-problems ul, td .flash ul { margin:0; padding-left:18px; }
 form.qb select { width:auto; }

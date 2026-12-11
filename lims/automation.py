@@ -1289,7 +1289,53 @@ def canonical_name(sample_id, tag, output_id, incoming_path):
     return f"{sample_id}_{tag}_{output_id}{rest}"
 
 
-def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
+def proposals_token(conn, delivery_id):
+    """A short fingerprint of the worker's current proposals (which library each file is proposed for). The Queue page
+    sends back the one it was drawn from, so a confirmation made from a page the worker has since changed is refused."""
+    rows = conn.execute("SELECT incoming_path, library_id FROM delivery_file WHERE delivery_id=? ORDER BY incoming_path",
+                        (delivery_id,)).fetchall()
+    return hashlib.sha256(json.dumps([[r["incoming_path"], r["library_id"]] for r in rows]).encode()).hexdigest()[:16]
+
+
+_READS_KIND = (("fastq", re.compile(r"\.(fastq|fq)(\.(gz|bz2|zst))?$", re.I)), ("bam", re.compile(r"\.bam$", re.I)),
+               ("cram", re.compile(r"\.cram$", re.I)), ("signal", re.compile(r"\.(pod5|fast5)$", re.I)))
+# Which reads files each library-type platform (contracts/library_types.yaml) can deliver.
+_PLATFORM_KINDS = {"ILM": {"fastq", "bam", "cram"}, "PCB": {"bam"}, "ONT": {"fastq", "bam", "signal"}}
+
+
+def _reads_kind(path):
+    return next((k for k, rx in _READS_KIND if rx.search(path)), None)
+
+
+def _reads_stem(path):
+    """The name a library's reads files share: read, index, lane and chunk parts removed (as the worker groups them)."""
+    s = re.sub(r"\.(fastq|fq)(\.(gz|bz2|zst))?$|\.(bam|cram|pod5|fast5)$", "", path.rsplit("/", 1)[-1], flags=re.I)
+    s = re.sub(r"[._-]\d{3}$", "", s)
+    s = re.sub(r"[._-][RI][12]$", "", s, flags=re.I)
+    s = re.sub(r"[._-][12]$", "", s)
+    s = re.sub(r"[._-]L\d{3}$", "", s)
+    s = re.sub(r"[._-]S\d+$", "", s)
+    return s
+
+
+def _association_doubts(lt, paths, exact_elsewhere):
+    """Reasons a library's confirmed files look wrong; each needs a person's reason to go ahead."""
+    out = []
+    plat = lt.get("platform") if lt else None
+    bad = sorted({k for k in map(_reads_kind, paths) if k and plat in _PLATFORM_KINDS and k not in _PLATFORM_KINDS[plat]})
+    if bad:
+        out.append(f"{lt['code']} ({plat}) does not deliver {' or '.join(bad)} files")
+    stems = sorted({_reads_stem(p) for p in paths})
+    if len(stems) > 1:
+        out.append(f"its files come from {len(stems)} differently named read sets ({', '.join(stems[:3])}"
+                   + (", ..." if len(stems) > 3 else "") + ")")
+    if exact_elsewhere:
+        out.append(f"{len(exact_elsewhere)} file(s) were matched exactly (output ID or sample sheet) to "
+                   + ", ".join(sorted(exact_elsewhere)))
+    return out
+
+
+def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=None):
     """A person's confirmation of a whole delivery: which library each group of reads files belongs to.
     `libraries`: [{library_id?, files: [incoming_path], lims_number?, library_type?, output_id?, reason?}].
     A library_id of a submitted library (proposed here or still waiting) keeps its LIB record, type and output ID.
@@ -1299,7 +1345,12 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
     d = _delivery_row(conn, delivery_id)
     if d["state"] != "awaiting_association":
         raise Conflict("the delivery is not ready to confirm" if d["state"] != "associated" else "the delivery is already confirmed")
+    if proposals is not None and proposals != proposals_token(conn, d["id"]):
+        raise Conflict("the worker changed this delivery's proposals after the page was loaded: reload the page and check "
+                       "each row again")
     files = {f["incoming_path"]: f for f in conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],))}
+    exact = {r["id"]: r for r in conn.execute(
+        "SELECT * FROM library WHERE delivery_id=? AND state='proposed' AND evidence IN ('output_id','sample_sheet')", (d["id"],))}
     if not isinstance(libraries, list) or not libraries:
         raise Invalid("confirm at least one library")
     problems, used, plan, kept, out_ids = [], set(), [], set(), set()
@@ -1333,9 +1384,16 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
                 row = None
             else:
                 kept.add(row["id"])
+        reason = (lib.get("reason") or "").strip()
+        elsewhere = {f"L{files[p]['library_id']} ({exact[files[p]['library_id']]['output_id']})" for p in fl
+                     if p in files and files[p]["library_id"] in exact and (row is None or files[p]["library_id"] != row["id"])}
         if row is not None and row["submitted_at"]:            # a submitted library: fixed tube, type and output ID
             problems += [f"{q}: {x}" for x in _matches_submitted(conn, row, ln, ltype)]
-            plan.append({"files": fl, "row": row, "submitted": True})
+            doubts = _association_doubts(types.get(row["library_type"]), fl, elsewhere)
+            if doubts and not reason:
+                problems.append(f"{q} ({row['output_id']}): " + "; ".join(doubts) + ". Check the rows, or give a reason "
+                                "to confirm it anyway")
+            plan.append({"files": fl, "row": row, "submitted": True, "doubts": doubts, "reason": reason})
             continue
         tube = _tube_by_number(conn, ln.zfill(6)) if ln and ln.isdigit() and len(ln) <= 6 else None
         if tube is None and row is not None and not ln and row["sample_id"]:
@@ -1347,10 +1405,12 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
             problems.append(f"{q}: choose a library type")
         if tube is not None and tube["material_code"] == "LIB" and _lib_in_use(conn, tube["sample_id"]):
             problems.append(f"{q}: LIB tube {format_serial(tube['serial'])} already holds a library")
-        reason = (lib.get("reason") or "").strip()
         why = type_disagreements(conn, tube, lt) if tube is not None and lt is not None else []
         if why and not reason:
             problems.append(f"{q}: " + "; ".join(why) + ". Give a reason to confirm it anyway")
+        doubts = _association_doubts(lt, fl, elsewhere) if lt is not None else []
+        if doubts and not reason:
+            problems.append(f"{q}: " + "; ".join(doubts) + ". Check the rows, or give a reason to confirm it anyway")
         oid = lib.get("output_id") or (row["output_id"] if row is not None else None)
         if oid is not None:
             if not _is("output_id", oid):
@@ -1359,7 +1419,7 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
                 problems.append(f"{q}: output ID {oid} is already used; output IDs are never reused")
             out_ids.add(oid)
         plan.append({"files": fl, "row": row, "submitted": False, "tube": tube, "lt": lt, "oid": oid, "why": why,
-                     "reason": reason})
+                     "reason": reason, "doubts": doubts})
     ignored = list(ignored or [])
     for path in ignored:
         if path not in files:
@@ -1393,7 +1453,8 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
                          "WHERE id=?", (d["id"], stamp, user, stamp, lib["id"]))
             lid, lt, oid, lib_sid = lib["id"], types[lib["library_type"]], lib["output_id"], lib["sample_id"]
             _audit(conn, "library", lid, "confirm", user, before={"state": lib["state"]},
-                   after={"state": "confirmed", "delivery": fmt("d", d["id"])})
+                   after={"state": "confirmed", "delivery": fmt("d", d["id"]), **({"doubts": p["doubts"]} if p["doubts"] else {})},
+                   reason=p["reason"] or None)
         else:
             lt, tube = p["lt"], p["tube"]
             lib_sid, made_by = _lib_record(conn, tube, lt, user, d["vendor_code"], f"Found in delivery {fmt('d', d['id'])}.")
@@ -1410,7 +1471,8 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=()):
                                    "VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?)", vals + (d["id"],)).lastrowid
             _audit(conn, "library", lid, "confirm", user,
                    after={"state": "confirmed", "lims_number": format_serial(tube["serial"]), "library_type": lt["code"],
-                          "output_id": oid, "made_by": made_by, "submitted": False})
+                          "output_id": oid, "made_by": made_by, "submitted": False,
+                          **({"doubts": p["doubts"]} if p["doubts"] else {})}, reason=p["reason"] or None)
             if p["why"]:
                 _bypass(conn, user, "association_check", "library", lid, p["reason"])
         assay = lt["assay"] if ("assay", lt["assay"]) in codes else None
@@ -1476,15 +1538,9 @@ def withdraw_library(conn, library_id, user, reason):
     return library_dict(conn, _library_row(conn, lib["id"]))
 
 
-def reset_delivery(conn, delivery_id, actor, reason):
-    """Test environments only (the CLI refuses without LIMS_ALLOW_DATA_RESET=1): take a delivery back out, as if it
-    never arrived. Its runs (every attempt), their tasks, the libraries' QC results, data files and tasks, the delivery's
-    files and tasks and the delivery itself are deleted; a submitted library goes back to submitted, keeping its
-    output ID, and a library the delivery created is deleted. The audit log and bypass records are kept, and one audit
-    row records the reset. Objects in the buckets are not touched."""
-    reason = _need_reason(reason)
-    d = _delivery_row(conn, delivery_id)
-    did = fmt("d", d["id"])
+def _undo_association(conn, d, actor):
+    """What confirming a delivery led to, removed: its libraries' runs (every attempt), their tasks, the libraries'
+    QC results, data files and tasks. Returns (libraries, run ids, counts)."""
     libs = conn.execute("SELECT * FROM library WHERE delivery_id=?", (d["id"],)).fetchall()
     lib_ids = [x["id"] for x in libs]
     run_ids = sorted({r["run_id"] for lid in lib_ids for r in conn.execute(
@@ -1529,7 +1585,11 @@ def reset_delivery(conn, delivery_id, actor, reason):
     for rid in run_ids:
         conn.execute("DELETE FROM workflow_run_input WHERE run_id=?", (rid,))
         conn.execute("DELETE FROM workflow_run WHERE id=?", (rid,))
-    counts["files"] = conn.execute("DELETE FROM delivery_file WHERE delivery_id=?", (d["id"],)).rowcount
+    counts["_drop_tasks"] = drop_tasks
+    return libs, run_ids, counts
+
+
+def _release_libraries(conn, libs, counts):
     for lib in libs:
         if lib["submitted_at"]:
             conn.execute("UPDATE library SET state='submitted', delivery_id=NULL, evidence='none', confirmed_by=NULL, "
@@ -1539,11 +1599,52 @@ def reset_delivery(conn, delivery_id, actor, reason):
         else:
             conn.execute("DELETE FROM library WHERE id=?", (lib["id"],))
             counts["libraries_deleted"] += 1
+
+
+def reset_delivery(conn, delivery_id, actor, reason):
+    """Test environments only (the CLI refuses without LIMS_ALLOW_DATA_RESET=1): take a delivery back out, as if it
+    never arrived. Its runs (every attempt), their tasks, the libraries' QC results, data files and tasks, the delivery's
+    files and tasks and the delivery itself are deleted; a submitted library goes back to submitted, keeping its
+    output ID, and a library the delivery created is deleted. The audit log and bypass records are kept, and one audit
+    row records the reset. Objects in the buckets are not touched."""
+    reason = _need_reason(reason)
+    d = _delivery_row(conn, delivery_id)
+    did = fmt("d", d["id"])
+    libs, run_ids, counts = _undo_association(conn, d, actor)
+    drop_tasks = counts.pop("_drop_tasks")
+    counts["files"] = conn.execute("DELETE FROM delivery_file WHERE delivery_id=?", (d["id"],)).rowcount
+    _release_libraries(conn, libs, counts)
     drop_tasks("delivery", [did])
     conn.execute("DELETE FROM delivery WHERE id=?", (d["id"],))
     _audit(conn, "delivery", did, "delete", actor, reason=f"test data reset: {reason}",
-           before={"folder": d["folder"], "vendor": d["vendor_code"], "libraries": [f"L{x}" for x in lib_ids],
+           before={"folder": d["folder"], "vendor": d["vendor_code"], "libraries": [f"L{x['id']}" for x in libs],
                    "runs": [fmt("r", r) for r in run_ids]}, after=counts)
+    return {"delivery_id": did, **counts}
+
+
+def reopen_delivery(conn, delivery_id, actor, reason):
+    """Undo a delivery's confirmation (a wrong association), keeping the delivery and its promoted files: its runs,
+    QC results, data files and tasks are deleted as in reset_delivery, submitted libraries go back to submitted, and
+    the delivery returns to receiving, so the worker proposes again and a person confirms again. A delivery whose
+    confirmation created libraries (no submission recorded) is refused: their LIB records would be left behind.
+    Objects in the buckets are not touched; one audit row records the reopening."""
+    reason = _need_reason(reason)
+    d = _delivery_row(conn, delivery_id)
+    did = fmt("d", d["id"])
+    if d["state"] != "associated":
+        raise Conflict("only a confirmed delivery can be reopened")
+    made = [x["id"] for x in conn.execute("SELECT id FROM library WHERE delivery_id=? AND submitted_at IS NULL", (d["id"],))]
+    if made:
+        raise Conflict("the confirmation created libraries " + ", ".join(f"L{x}" for x in made)
+                       + "; reopening would leave their LIB records behind")
+    libs, run_ids, counts = _undo_association(conn, d, actor)
+    counts.pop("_drop_tasks")
+    counts["files"] = conn.execute("UPDATE delivery_file SET library_id=NULL, canonical_name=NULL, ignored=0 "
+                                   "WHERE delivery_id=?", (d["id"],)).rowcount
+    _release_libraries(conn, libs, counts)
+    conn.execute("UPDATE delivery SET state='receiving', confirmed_by=NULL, confirmed_at=NULL WHERE id=?", (d["id"],))
+    _audit(conn, "delivery", did, "reopen", actor, reason=reason, before={"state": "associated",
+           "libraries": [f"L{x['id']}" for x in libs], "runs": [fmt("r", r) for r in run_ids]}, after=counts)
     return {"delivery_id": did, **counts}
 
 

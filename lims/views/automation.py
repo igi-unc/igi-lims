@@ -68,7 +68,8 @@ def submit(conn, user, d):
 @writer_required
 @action
 def confirm_delivery(conn, user, d, did):
-    return A.confirm_delivery(conn, A.parse("d", did), user, d.get("libraries"), d.get("ignored") or [])
+    return A.confirm_delivery(conn, A.parse("d", did), user, d.get("libraries"), d.get("ignored") or [],
+                              proposals=d.get("proposals"))
 
 
 @bp.route("/deliveries/<did>/close", methods=("POST",))

@@ -125,3 +125,39 @@ def test_reset_delivery_takes_test_data_back_out(app, worker, client, tubes, mon
         assert db.execute("SELECT count(*) FROM audit_log WHERE table_name='workflow_run'").fetchone()[0] > 0   # kept
     assert worker.get("/api/deliveries/d-0001", headers=TOKEN).status_code == 404
     assert run_cli(["reset-delivery", "d-0001", "--reason", "again"]).exit_code != 0
+
+
+def test_reopen_delivery_undoes_a_wrong_confirmation(app, worker, client, tubes, monkeypatch):
+    L = confirmed(worker, client, tubes)
+    wes, rna = L["ad-wes-tumor"], L["ar-rna-tumor"]
+    cli = app.test_cli_runner()
+
+    def run_cli(args):
+        with app.app_context():
+            return cli.invoke(args=args)
+    monkeypatch.setenv("LIMS_ALLOW_DATA_RESET", "1")
+    out = run_cli(["reopen-delivery", "d-0001", "--reason", "files under the wrong library"])
+    assert out.exit_code != 0 and "created libraries" in out.output      # their LIB records would be left behind
+    with app.app_context():                     # both submitted, as the synthetic P105 libraries are
+        db = get_db()
+        db.execute("UPDATE library SET submitted_at='2026-11-01T00:00:00Z', submitted_by='bob', facility='HTSF' "
+                   "WHERE id IN (?,?)", (wes, rna))
+        db.commit()
+    rid = _qc_run(worker, sorted([wes, rna]))
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-11T12:00:00Z"}, headers=TOKEN)
+    out = run_cli(["reopen-delivery", "d-0001", "--reason", "files under the wrong library"])
+    assert out.exit_code == 0, out.output
+    import json as _json
+    got = _json.loads(out.output.strip().splitlines()[-1])
+    assert got["runs"] == 1 and got["libraries_reset"] == 2 and got["data_files"] == 4
+    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    assert d["state"] == "receiving" and all(f["state"] == "promoted" and f["library_id"] is None for f in d["files"])
+    with app.app_context():
+        db = get_db()
+        assert {r["state"] for r in db.execute("SELECT state FROM library WHERE id IN (?,?)", (wes, rna))} == {"submitted"}
+        assert db.execute("SELECT count(*) FROM workflow_run").fetchone()[0] == 0
+        a = db.execute("SELECT * FROM audit_log WHERE record_id='d-0001' AND action='reopen'").fetchone()
+        assert a is not None and a["reason"] == "files under the wrong library"
+    # the worker's next pass proposes again; then the delivery can be confirmed again
+    assert worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
+    assert run_cli(["reopen-delivery", "d-0001", "--reason", "again"]).exit_code != 0   # not confirmed now

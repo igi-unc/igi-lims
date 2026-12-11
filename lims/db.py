@@ -493,6 +493,27 @@ def reset_delivery_command(delivery_id, reason, username):
     click.echo(json.dumps(out, sort_keys=True))
 
 
+@click.command("reopen-delivery")
+@click.argument("delivery_id")
+@click.option("--reason", required=True, help="Why the confirmation is undone (audited).")
+@click.option("--user", "username", default="admin-cli", show_default=True, help="Name recorded as the actor")
+def reopen_delivery_command(delivery_id, reason, username):
+    """Test environments only: undo a delivery's confirmation (its runs, QC results and data files go; submitted
+    libraries return to submitted) and send it back to the worker for new proposals. Refused unless
+    LIMS_ALLOW_DATA_RESET=1. The promoted files and bucket objects stay."""
+    if os.environ.get("LIMS_ALLOW_DATA_RESET") != "1":
+        raise click.ClickException("refused: set LIMS_ALLOW_DATA_RESET=1 for this command (test environments only)")
+    from . import automation as A
+    conn = get_db()
+    try:
+        out = A.reopen_delivery(conn, A.parse("d", delivery_id), username, reason)
+    except (A.NotFound, A.Conflict, A.Invalid) as e:
+        conn.rollback()
+        raise click.ClickException(str(getattr(e, "problems", None) or e))
+    conn.commit()
+    click.echo(json.dumps(out, sort_keys=True))
+
+
 @click.command("set-password")
 @click.argument("username")
 @click.option("--password", prompt=True, hide_input=True, confirmation_prompt=True)
@@ -571,3 +592,4 @@ def init_app(app):
     app.cli.add_command(demo_reset_command)
     app.cli.add_command(demo_submit_command)
     app.cli.add_command(reset_delivery_command)
+    app.cli.add_command(reopen_delivery_command)

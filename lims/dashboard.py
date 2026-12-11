@@ -305,6 +305,7 @@ def _delivery_card(conn, d, now, waiting_libs):
     rows.sort(key=lambda r: (r["participant"] == "", r["participant"], r["name"]))
     since = _parse(d["completed_at"] or d["last_upload_at"])
     return {"delivery_id": det["delivery_id"], "vendor": det["vendor"], "folder": det["folder"],
+            "proposals": A.proposals_token(conn, d["id"]),
             "waiting": duration((now - since).total_seconds()) if since else "",
             "sets": rows, "reads_files": sum(len(r["files"]) for r in rows),
             "other_files": len(det["files"]) - sum(len(r["files"]) for r in rows),
