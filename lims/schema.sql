@@ -433,6 +433,7 @@ CREATE TABLE IF NOT EXISTS workflow_run (
     params_json       TEXT NOT NULL DEFAULT '{}',
     bypass_ids_json   TEXT NOT NULL DEFAULT '[]',
     cancel_requested  INTEGER NOT NULL DEFAULT 0,
+    fresh             INTEGER NOT NULL DEFAULT 0,      -- a retry started from scratch (its own engine project)
     flagged           INTEGER NOT NULL DEFAULT 0,      -- an input library was later withdrawn or blocked
     detail_code       TEXT,
     created_by        TEXT NOT NULL,
@@ -473,10 +474,22 @@ CREATE TABLE IF NOT EXISTS task (
     closed              TEXT,
     closed_by           TEXT,
     reminders_sent      INTEGER NOT NULL DEFAULT 0,
-    last_reminded_at    TEXT
+    last_reminded_at    TEXT,
+    owner               TEXT,                       -- the person it was assigned to (a username), or none
+    snoozed_until       TEXT                        -- hidden from the Queue and not reminded until then
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_open_key ON task(dedupe_key) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS idx_task_state ON task(state);
+
+-- What people found or did about a task. LIMS only: never sent to Slack.
+CREATE TABLE IF NOT EXISTS task_note (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     INTEGER NOT NULL REFERENCES task(id),
+    username    TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    created     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_task_note_task ON task_note(task_id);
 
 -- One row each time a person bypasses a gate. Never edited or deleted.
 CREATE TABLE IF NOT EXISTS bypass (

@@ -161,3 +161,64 @@ def test_reopen_delivery_undoes_a_wrong_confirmation(app, worker, client, tubes,
     # the worker's next pass proposes again; then the delivery can be confirmed again
     assert worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
     assert run_cli(["reopen-delivery", "d-0001", "--reason", "again"]).exit_code != 0   # not confirmed now
+
+
+def test_run_page_shows_the_live_output(app, worker, client, tubes, tmp_path):
+    import json
+    L = confirmed(worker, client, tubes)
+    rid = _qc_run(worker, sorted(L.values()))
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "batch_job_id": "igi-x-1", "started": "2026-12-11T12:00:00Z",
+                                           "results_uri": f"gs://example-igi-results/P101/qc/{rid}/"}, headers=TOKEN)
+    assert 'id="live"' not in client.get(f"/analysis/runs/{rid}").get_data(as_text=True)      # RUN_FILES unset
+    app.config["RUN_FILES"] = str(tmp_path)
+    try:
+        assert 'id="live"' in client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
+        d = client.get(f"/analysis/runs/{rid}/live.json").get_json()
+        assert d["state"] == "running" and d["live"] is None and d["error"] is None             # not written yet
+        live = {"schema_version": 1, "run_id": rid, "updated": "2026-12-11T12:05:00Z", "console_lines": 2,
+                "console": ["executor >  google-batch (1)", "[ab/123456] process > qc (SQ00001) [  0%] 0 of 1"],
+                "tasks": [{"name": "qc (SQ00001)", "status": "COMPLETED", "exit": "0"}], "task_counts": {"COMPLETED": 1}}
+        f = tmp_path / "example-igi-results" / "P101" / "qc" / rid / "_run" / "live.json"
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps(live))
+        d = client.get(f"/analysis/runs/{rid}/live.json").get_json()
+        assert d["live"] == live
+        login(client, "vic")                                       # viewers may watch
+        assert client.get(f"/analysis/runs/{rid}/live.json").get_json()["live"]["console_lines"] == 2
+        assert client.get("/analysis/runs/r-999999/live.json").status_code == 404
+        assert app.test_client().get(f"/analysis/runs/{rid}/live.json").status_code in (302, 401)
+    finally:
+        app.config["RUN_FILES"] = None
+
+
+def test_run_page_cancels_and_retries(app, worker, client, tubes):
+    L = confirmed(worker, client, tubes)                           # logs in a writer
+    rid = _qc_run(worker, sorted(L.values()))
+    page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
+    assert "Cancel run" in page and "Retry (same run)" not in page
+    assert client.post(f"/runs/{rid}/cancel", json={"reason": "new quick-qc commit"}).status_code == 200
+    page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
+    assert "cancel requested" in page and "Cancel run" not in page
+    assert worker.patch(f"/api/runs/{rid}", json={"state": "running", "batch_job_id": "igi-x-1"},
+                        headers=TOKEN).status_code == 200
+    assert worker.patch(f"/api/runs/{rid}", json={"state": "cancelled"}, headers=TOKEN).status_code == 200
+    page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
+    assert "Retry (same run)" in page and "Cancel run" not in page
+    r = client.post(f"/runs/{rid}/retry", json={})
+    assert r.status_code in (200, 201)
+    nxt = r.get_json()["run_id"]
+    assert nxt != rid
+    assert "Retry (same run)" not in client.get(f"/analysis/runs/{rid}").get_data(as_text=True)   # a later attempt exists
+    assert "Cancel run" in client.get(f"/analysis/runs/{nxt}").get_data(as_text=True)
+    assert r.get_json()["fresh"] is False
+    # cancel the retry too, then retry it from scratch
+    assert client.post(f"/runs/{nxt}/cancel", json={}).status_code == 200
+    assert worker.patch(f"/api/runs/{nxt}", json={"state": "running", "batch_job_id": "igi-x-2"}, headers=TOKEN).status_code == 200
+    assert worker.patch(f"/api/runs/{nxt}", json={"state": "cancelled"}, headers=TOKEN).status_code == 200
+    assert "Retry (from scratch)" in client.get(f"/analysis/runs/{nxt}").get_data(as_text=True)
+    assert client.post(f"/runs/{nxt}/retry", json={"fresh": "maybe"}).status_code == 400
+    r = client.post(f"/runs/{nxt}/retry", json={"fresh": True})
+    third = r.get_json()
+    assert third["fresh"] is True and third["attempt"] == 3
+    assert worker.get(f"/api/runs/{third['run_id']}", headers=TOKEN).get_json()["fresh"] is True
+    assert "retried from scratch" in client.get(f"/analysis/runs/{third['run_id']}").get_data(as_text=True)

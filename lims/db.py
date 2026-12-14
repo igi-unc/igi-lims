@@ -28,7 +28,7 @@ SERIAL_KEYS = {"delivery": "id", "delivery_file": "id", "library": "id", "workfl
                "audit_log": "id", "attribute_definition": "id", "attachment": "id"}
 SERIAL_TABLES = tuple(SERIAL_KEYS)
 # Every table, in dependency order, for reset_db.
-ALL_TABLES = ("workflow_run_input", "workflow_run", "bypass", "task", "notification", "notification_subscription",
+ALL_TABLES = ("workflow_run_input", "workflow_run", "bypass", "task_note", "task", "notification", "notification_subscription",
               "participant_automation", "delivery_file", "library", "delivery", "vendor", "automation_state", "reagent_barcode", "seq_qc_check", "seq_qc", "label_print", "print_job", "sample_correction", "sample_attribute", "attachment", "audit_log", "data_file", "custody_event", "sample", "collection", "participant", "id_counter",
               "account", "attribute_definition", "derivation_rule", "code_list", "approval_request")
 
@@ -269,7 +269,8 @@ def _migrate(conn):
 # Columns added after the table first shipped. Run after schema.sql, so _migrate's table rebuilds cannot drop them.
 ADDED_COLUMNS = [("account", "slack_user_id", "TEXT"), ("data_file", "library_id", "INTEGER"),
                  ("participant", "hla_alleles", "TEXT"), ("participant", "hla_source", "TEXT"),
-                 ("workflow_run", "manifest", "TEXT")]
+                 ("workflow_run", "manifest", "TEXT"), ("task", "owner", "TEXT"), ("task", "snoozed_until", "TEXT"),
+                 ("workflow_run", "fresh", "INTEGER NOT NULL DEFAULT 0")]
 
 
 def _add_columns(conn):
@@ -530,7 +531,7 @@ def set_password_command(username, password):
 
 # Columns added to existing tables by later versions: their absence makes the first request run init_db,
 # whose _migrate adds them (tables are covered by ALL_TABLES).
-REQUIRED_COLUMNS = [("library", "made_by"), ("workflow_run", "progress_phase"), ("account", "slack_user_id"), ("data_file", "library_id"), ("sample", "serial"), ("print_job", "reprint_reason"), ("data_file", "registry_id"), ("seq_qc", "library_name")]
+REQUIRED_COLUMNS = [("task", "snoozed_until"), ("library", "made_by"), ("workflow_run", "progress_phase"), ("account", "slack_user_id"), ("data_file", "library_id"), ("sample", "serial"), ("print_job", "reprint_reason"), ("data_file", "registry_id"), ("seq_qc", "library_name")]
 
 
 def _table_exists(conn, table):

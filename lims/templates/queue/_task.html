@@ -1,0 +1,49 @@
+{# Task pieces shared by the Queue and the task page. The forms post to session-only routes (views/automation.py) via queue.js. #}
+{% macro go_links(t) -%}
+{%- for l in t.go %}<a href="{{ url_for(l.endpoint, **l.args) }}{{ l.anchor }}">{{ l.label }}</a>{% if not loop.last %} · {% endif %}{% endfor -%}
+{%- endmacro %}
+
+{% macro about(t) -%}
+{{ t.subject.type|replace('_', ' ') }} <code class="wrap">{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}
+{%- if t.library %} <span class="pl st-{{ t.library.state }}">{{ t.library.label }}</span>{% endif %}
+{%- if t.run %}<br><span class="small">{{ t.run.workflow }} for {{ t.run.participant }}, attempt {{ t.run.attempt }}, {{ t.run.state }}{% if t.run.detail_code %}: <code>{{ t.run.detail_code }}</code>{% endif %}</span>
+{%- if t.run.message %}<br><span class="small muted wrap">{{ t.run.message[:200] }}</span>{% endif %}{% endif %}
+{%- if t.go %}<br><span class="small">Go to: {{ go_links(t) }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro owner(t) -%}
+{%- if t.owner %}<b>{{ t.owner }}</b>{% else %}<span class="muted">nobody yet</span>{% endif %}
+<br><span class="muted small" title="who reminders mention when nobody owns it">{{ t.assignees|join(', ') or 'no assignees' }}</span>
+{%- endmacro %}
+
+{# The action that fixes this kind of task, where the LIMS has one. #}
+{% macro kind_action(t) -%}
+{%- if t.run and t.run.retryable %}<button type="button" class="small qr" data-run="{{ t.subject.id }}" data-task="{{ t.task_id }}">Retry (same run)</button> {% endif %}
+{%- if t.action and t.action.type == 'cancel_run' %}<details><summary class="small">Cancel the run…</summary>
+  <form class="qa qinline" data-url="{{ url_for('automation.cancel_run', rid=t.action.run_id) }}" data-done="Cancel requested for run {{ t.action.run_id }}; the worker stops it within a few minutes.">
+    <input name="reason" placeholder="why cancel it" size="24" required> <button type="submit" class="small secondary">Cancel run</button></form></details>{% endif %}
+{%- if t.action and t.action.type == 'close_delivery' %}<details><summary class="small">Close the delivery unverified…</summary>
+  <form class="qv" data-delivery="{{ t.action.delivery_id }}"><input name="reason" placeholder="e.g. vendor confirmed the run has no more files" size="34" required> <button type="submit" class="small secondary">Close</button></form></details>{% endif %}
+{%- if t.action and t.action.type == 'withdraw' %}<details><summary class="small">Withdraw one of the {{ t.action.libraries|length }} {{ t.action.library_type }} libraries…</summary>
+  {% for x in t.action.libraries %}<form class="qw qinline" data-library="{{ x.library_id }}"><span class="pl st-{{ x.state }}">{{ x.label }}</span>
+    <input name="reason" placeholder="why it should not be used" size="22" required> <button type="submit" class="small secondary">Withdraw</button></form>{% endfor %}</details>{% endif %}
+{%- endmacro %}
+
+{% macro manage(t, owners) -%}
+<div class="qt-tools">
+  <form class="qa qinline" data-url="{{ url_for('automation.assign_task', tid=t.task_id) }}" data-done="Task {{ t.task_id }} assigned.">
+    <select name="owner" aria-label="Owner of {{ t.task_id }}" autocomplete="off"><option value="">nobody</option>{% for u in owners %}<option{% if u == t.owner %} selected{% endif %}>{{ u }}</option>{% endfor %}</select>
+    <button type="submit" class="small secondary">Assign</button></form>
+  {% if t.owner != g.user.username %}<form class="qa qinline" data-url="{{ url_for('automation.assign_task', tid=t.task_id) }}" data-done="Task {{ t.task_id }} is yours.">
+    <input type="hidden" name="owner" value="{{ g.user.username }}"><button type="submit" class="small secondary">Take it</button></form>{% endif %}
+  <form class="qa qinline" data-url="{{ url_for('automation.snooze_task', tid=t.task_id) }}" data-done="Task {{ t.task_id }} snoozed; it comes back on its own.">
+    <select name="hours" aria-label="Snooze {{ t.task_id }} for" autocomplete="off"><option value="4">4 hours</option><option value="24">1 day</option><option value="72">3 days</option><option value="168">1 week</option></select>
+    <input name="reason" placeholder="waiting for… (optional)" size="18" autocomplete="off"> <button type="submit" class="small secondary">Snooze</button></form>
+  <form class="qa qinline" data-url="{{ url_for('automation.ping_task', tid=t.task_id) }}" data-done="Ping for task {{ t.task_id }} recorded for Slack; the task page shows whether it was posted.">
+    <button type="submit" class="small secondary">Ping on Slack</button> <span class="muted small">mentions {{ t.owner or 'the assignees' }}; at most once an hour</span></form>
+</div>
+{%- endmacro %}
+
+{% macro close_form(t) -%}
+<form class="qt qinline" data-task="{{ t.task_id }}"><input name="reason" placeholder="what was done (optional)" size="24" autocomplete="off"> <button type="submit" class="small secondary">Close</button></form>
+{%- endmacro %}

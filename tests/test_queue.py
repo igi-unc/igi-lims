@@ -133,13 +133,13 @@ def test_a_failed_run_can_be_retried_from_the_queue(app, worker, client, tubes):
                                         "dedupe_key": f"run_failed:{rid}", "assignee_roles": ["subscribers_runs", "admins"]},
                     headers=TOKEN).get_json()
     page = client.get("/queue/").get_data(as_text=True)
-    assert f'data-run="{rid}" data-task="{t["task_id"]}">Retry run' in page
+    assert f'data-run="{rid}" data-task="{t["task_id"]}">Retry (same run)' in page
     assert "runner_error" in page and "raft setup failed" in page and "qc for P101, attempt 1, failed" in page
     # what the button does: retry, then close the task; the retried run is no longer offered
     r2 = client.post(f"/runs/{rid}/retry", json={})
     assert r2.status_code == 200 and r2.get_json()["attempt"] == 2
     page = client.get("/queue/").get_data(as_text=True)
-    assert "Retry run" not in page
+    assert "Retry (same run)" not in page
 
 
 def test_a_delivery_being_checked_shows_its_progress(app, worker, client):

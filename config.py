@@ -122,6 +122,10 @@ SUPABASE_SERVICE_KEY = os.environ.get("LIMS_SUPABASE_SERVICE_KEY") or os.environ
 STORAGE_BUCKET = os.environ.get("LIMS_STORAGE_BUCKET", "lims-attachments")
 ATTACHMENT_BUCKET = os.environ.get("LIMS_ATTACHMENT_BUCKET") or None      # Cloud Storage (Cloud Run); wins over the others
 STORAGE_EMULATOR_HOST = os.environ.get("STORAGE_EMULATOR_HOST") or None
+# Where the run page reads a run's live view (<results_uri>_run/live.json, written by the runner): "gcs" for
+# Cloud Storage with the service's own identity, or a local directory holding <bucket>/<path> copies (tests).
+# Unset: the run page has no live view.
+RUN_FILES = os.environ.get("LIMS_RUN_FILES") or None
 
 # Public demonstration instance: credentials shown on the login page, data rebuilt by
 # `flask demo-reset` or the /cron/demo-reset endpoint (Vercel cron with CRON_SECRET).

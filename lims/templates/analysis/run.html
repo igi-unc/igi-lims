@@ -6,16 +6,110 @@
 <table class="compact"><tbody>
 <tr><th>Workflow</th><td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td></tr>
 <tr><th>Participant</th><td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td></tr>
-<tr><th>Libraries</th><td>{% for x in r.inputs %}<span class="lib" title="{{ x.library_type }}{% if x.lims_number %}, tube {{ x.lims_number }}{% endif %}">{{ x.label }}{% if x.tag %} <span class="muted small">{{ x.tag }}</span>{% endif %}</span> {% endfor %}</td></tr>
-<tr><th>State</th><td>{{ r.state }}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}
+<tr><th>Libraries</th><td><ul class="run-libs">{% for x in r.inputs %}<li><span class="lib" title="{{ x.library_type }}{% if x.lims_number %}, tube {{ x.lims_number }}{% endif %}">{{ x.label }}{% if x.tag %} <span class="muted small">{{ x.tag }}</span>{% endif %}</span></li>{% endfor %}</ul></td></tr>
+<tr><th>State</th><td>{{ r.state }}{% if r.fresh %} <span class="tag">retried from scratch</span>{% endif %}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}
   {% if r.progress %}<div class="small">{{ r.progress.tasks_completed }}{% if r.progress.tasks_total %} of {{ r.progress.tasks_total }}{% endif %} tasks{% if r.progress.tasks_cached %} ({{ r.progress.tasks_cached }} reused){% endif %}{% if r.progress.message %} · {{ r.progress.message }}{% endif %}</div>{% endif %}</td></tr>
 <tr><th>Time</th><td class="small">created {{ (r.created_at or '')[:16]|replace('T', ' ') }} by {{ r.created_by }}{% if r.started %} · started {{ r.started[:16]|replace('T', ' ') }}{% endif %}{% if r.ended %} · ended {{ r.ended[:16]|replace('T', ' ') }}{% endif %}{% if r.elapsed %} · {{ r.elapsed }}{% endif %}</td></tr>
 {% if r.bypass_ids %}<tr><th>Bypasses</th><td>{{ r.bypass_ids|join(', ') }}</td></tr>{% endif %}
 <tr><th>Logs</th><td>{% if r.logs_url %}<a href="{{ r.logs_url }}" target="_blank" rel="noopener">RAFT and Nextflow logs</a> <span class="muted small">(saved every 10 minutes while the run runs)</span>{% else %}<span class="muted">none until the run starts</span>{% endif %}</td></tr>
 <tr><th>Files</th><td>{% if r.results_url %}<a href="{{ r.results_url }}" target="_blank" rel="noopener">results</a>{% endif %}{% if r.workflows_url %} · <a href="{{ r.workflows_url }}" target="_blank" rel="noopener">workflow folder</a> <span class="muted small">(engine work folders{% if r.retention_days %}, kept {{ r.retention_days }} days{% endif %})</span>{% endif %}{% if r.batch_job_id %} · <span class="muted small">Batch job <code>{{ r.batch_job_id }}</code></span>{% endif %}</td></tr>
-{% if r.attempts|length > 1 %}<tr><th>Attempts</th><td>{% for a in r.attempts %}<a href="{{ url_for('analysis.run', run_id=a.run_id) }}"><code>{{ a.run_id }}</code></a> <span class="pl st-{{ a.state }}">{{ a.state }}</span>{% if a.detail_code %} <span class="muted small">{{ a.detail_code|replace('_', ' ') }}</span>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
+{% if g.user.role in ('admin', 'user') and (r.cancellable or r.retryable or r.cancel_requested) %}<tr><th>Actions</th><td id="run-actions">
+  {%- if r.cancellable %}<details><summary class="small">Cancel the run…</summary>
+  <form class="run-act" data-url="{{ url_for('automation.cancel_run', rid=r.run_id) }}" data-confirm="Cancel run {{ r.run_id }}? The worker stops its Batch job within a few minutes; a retry then resumes from the tasks already done.">
+    <input name="reason" placeholder="reason (optional)" size="40"> <button type="submit" class="small">Cancel run</button></form></details>
+  {%- elif r.cancel_requested and r.state in ('queued', 'running') %}<span class="muted small">cancel requested; the worker stops the run within a few minutes</span>{% endif %}
+  {%- if r.retryable %}<form class="run-act" data-url="{{ url_for('automation.retry_run', rid=r.run_id) }}" data-confirm="Retry run {{ r.run_id }}, resuming it? The new attempt runs in this run's project and reuses the tasks it finished; changed workflow code reruns what it touches.">
+    <button type="submit" class="small">Retry (same run)</button> <span class="muted small">resumes: finished tasks are reused</span></form>
+  <form class="run-act" data-url="{{ url_for('automation.retry_run', rid=r.run_id) }}" data-fresh="1" data-confirm="Retry run {{ r.run_id }} from scratch? The new attempt gets its own project and reruns every task.">
+    <button type="submit" class="small">Retry (from scratch)</button> <span class="muted small">its own project; every task runs again</span></form>{% endif %}
+  <div class="flash error" id="run-act-error" hidden></div>
+</td></tr>
+<script>
+(function () {
+  document.querySelectorAll("form.run-act").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (!window.confirm(form.getAttribute("data-confirm"))) return;
+      var body = {}, button = form.querySelector("button"), box = document.getElementById("run-act-error");
+      new FormData(form).forEach(function (v, k) { body[k] = String(v).trim(); });
+      if (form.getAttribute("data-fresh")) body.fresh = true;
+      button.disabled = true;
+      fetch(form.getAttribute("data-url"), {method: "POST", headers: {"Content-Type": "application/json"},
+                                            credentials: "same-origin", body: JSON.stringify(body)})
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
+        .then(function (res) {
+          if (res.ok) {
+            var next = res.body && res.body.run_id;
+            if (next && next !== "{{ r.run_id }}") window.location = "{{ url_for('analysis.run', run_id='RUNID') }}".replace("RUNID", next);
+            else window.location.reload();
+            return;
+          }
+          button.disabled = false;
+          box.hidden = false;
+          box.textContent = (res.body && (res.body.error || (res.body.problems || []).join("; "))) || ("The LIMS answered " + res.status + ".");
+        });
+    });
+  });
+})();
+</script>{% endif %}
+{% if r.attempts|length > 1 %}<tr><th>Attempts</th><td>{% for a in r.attempts %}<a href="{{ url_for('analysis.run', run_id=a.run_id) }}"><code>{{ a.run_id }}</code></a> <span class="pl st-{{ a.state }}">{{ a.state }}</span>{% if a.fresh %} <span class="muted small">from scratch</span>{% endif %}{% if a.detail_code %} <span class="muted small">{{ a.detail_code|replace('_', ' ') }}</span>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>{% endif %}
 </tbody></table>
 </div>
+
+{% if r.live and r.state != 'queued' %}
+<div class="card" id="live" data-url="{{ url_for('analysis.run_live', run_id=r.run_id) }}" data-state="{{ r.state }}">
+<h2>Live output <span class="muted small" id="live-meta">loading…</span></h2>
+<p class="muted small">RAFT and Nextflow as the runner last saw them, about every 20 seconds while the run runs{% if r.state in ('running',) %}; this page refreshes it every 15 seconds{% endif %}. The full logs are in the logs folder above.</p>
+<div id="live-counts" class="small"></div>
+<details id="live-tasks-box"><summary class="small">Tasks <span class="muted" id="live-tasks-n"></span></summary>
+<div class="scroll-x"><table class="compact mono-cells small"><thead><tr><th>Task</th><th>Status</th><th>Exit</th><th>Time</th><th>Submitted</th></tr></thead><tbody id="live-tasks"></tbody></table></div>
+</details>
+<pre class="console" id="live-console"></pre>
+<label class="small"><input type="checkbox" id="live-follow" checked> follow the end</label>
+</div>
+<script>
+(function () {
+  var box = document.getElementById("live"), con = document.getElementById("live-console");
+  var meta = document.getElementById("live-meta"), follow = document.getElementById("live-follow");
+  var FINAL = ["succeeded", "failed", "cancelled"];
+  function ago(t) {
+    var s = Math.max(0, Math.round((Date.now() - Date.parse(t)) / 1000));
+    return s < 90 ? s + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago";
+  }
+  function cell(row, text) { var td = document.createElement("td"); td.textContent = text || ""; row.appendChild(td); }
+  function show(d) {
+    var L = d.live;
+    if (d.error) { meta.textContent = "unavailable: " + d.error; }
+    else if (!L) { meta.textContent = FINAL.indexOf(d.state) >= 0 ? "none was saved for this run" : "nothing yet: the runner writes it once RAFT starts"; }
+    else {
+      meta.textContent = "updated " + ago(L.updated) + " · " + L.console_lines + " console lines"
+        + (L.console_lines > L.console.length ? " (last " + L.console.length + " shown)" : "");
+      var c = L.task_counts || {}, parts = [];
+      Object.keys(c).sort().forEach(function (k) { parts.push(c[k] + " " + k.toLowerCase()); });
+      document.getElementById("live-counts").textContent = parts.length ? "Tasks: " + parts.join(" · ") : "";
+      var tb = document.getElementById("live-tasks"); tb.innerHTML = "";
+      L.tasks.slice().reverse().forEach(function (t) {
+        var tr = document.createElement("tr");
+        [t.name, t.status, t.exit, t.duration, t.submit].forEach(function (v) { cell(tr, v); });
+        if (t.status === "FAILED" || t.status === "ABORTED") tr.className = "bad";
+        tb.appendChild(tr);
+      });
+      document.getElementById("live-tasks-n").textContent = "(" + L.tasks.length + ", newest first)";
+      con.textContent = L.console.join("\n");
+      if (follow.checked) con.scrollTop = con.scrollHeight;
+    }
+    if (d.state !== box.dataset.state) { box.dataset.state = d.state; }
+    return FINAL.indexOf(d.state) < 0;
+  }
+  function poll() {
+    fetch(box.dataset.url, {credentials: "same-origin"}).then(function (r) { return r.json(); })
+      .then(function (d) { if (show(d)) setTimeout(poll, 15000); })
+      .catch(function () { meta.textContent = "could not load; retrying"; setTimeout(poll, 30000); });
+  }
+  poll();
+})();
+</script>
+{% endif %}
 
 <div class="card" id="manifest">
 <h2>Manifest</h2>

@@ -25,6 +25,7 @@ def create_app(test_config=None):
     for m in (main, samples, participants, admin, api, qcimport, demo, collections, printing, seqqc, reagents, automation,
               automation_api, analysis, queue):
         app.register_blueprint(m.bp)
+    app.register_blueprint(queue.tasks_bp)
 
     @app.context_processor
     def queue_badge():

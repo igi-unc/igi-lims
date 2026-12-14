@@ -186,12 +186,11 @@ form.qinline { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap;
 .qd-problems ul, td .flash ul { margin:0; padding-left:18px; }
 form.qb select { width:auto; }
 
-/* Libraries by stage: the main line, with Blocked branching off below In QC */
+/* Libraries by stage: the main line, with Blocked sitting below Eligible (aligned by the page script) */
 .pd-stages { overflow-x:auto; }
 .pd-stages .pd-flow { flex-wrap:nowrap; }
-.pd-side { display:flex; margin:2px 0 4px; padding-left:calc(3 * (110px + 6px + 40px)); }
-.pd-branch { position:relative; padding:8px 14px; border-radius:6px; min-width:110px; margin-top:14px; }
-.pd-branch::before { content:""; position:absolute; left:22px; top:-14px; height:14px; border-left:2px solid #d1d5db; }
+.pd-side { display:flex; margin:6px 0 4px; padding-left:calc(4 * (110px + 6px + 40px)); }
+.pd-branch { padding:8px 14px; border-radius:6px; min-width:110px; }
 .pd-branch .n { font-size:20px; font-weight:700; margin-right:4px; }
 .pd-branch .k { font-size:13px; margin-right:8px; }
 .pd-stage { cursor:pointer; }
@@ -207,3 +206,23 @@ form.qb select { width:auto; }
 .st-analysis { background:#c7d2fe; color:#3730a3; }
 .st-summarizing { background:#ccfbf1; color:#115e59; }
 .st-reports { background:#bbf7d0; color:#14532d; font-weight:600; }
+
+/* Queue tasks: actions beside each task, and the task page */
+.qt-table td { vertical-align:top; }
+.qt-more summary, .qt-snoozed summary { cursor:pointer; margin-top:4px; }
+.qt-tools { display:flex; flex-direction:column; gap:6px; margin:6px 0; }
+.qt-tools select { width:auto; }
+.qt-act { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-start; margin-bottom:8px; }
+.qt-notes { list-style:none; padding:0; margin:0 0 10px; }
+.qt-notes li { border-left:3px solid #e5e7eb; padding:4px 10px; margin:6px 0; }
+.qt-kv th { text-align:left; width:120px; vertical-align:top; }
+/* A run's libraries in equal columns, so the chips line up from row to row */
+.pl-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(10.5rem, 1fr)); gap:3px 6px; min-width:21rem; }
+.pl-grid .pl { justify-self:start; }
+
+pre.console { background:#111418; color:#d8dee6; padding:8px 10px; border-radius:4px; overflow:auto; font-size:12px;
+  line-height:1.35; max-height:28rem; white-space:pre; margin:8px 0 4px; }
+#live tr.bad td { color:#a1260d; }
+
+ul.run-libs { list-style: none; margin: 0; padding: 0; }
+ul.run-libs li { margin: 0.1em 0; }

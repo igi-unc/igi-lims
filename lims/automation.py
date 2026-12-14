@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import yaml
 from flask import current_app
@@ -678,7 +678,8 @@ def run_dict(conn, r):
             "idempotency_key": r["idempotency_key"], "trigger": r["trigger"], "state": r["state"],
             "batch_job_id": r["batch_job_id"], "workflows_uri": r["workflows_uri"], "results_uri": r["results_uri"],
             "supersedes": fmt("r", r["supersedes"]), "bypass_ids": json.loads(r["bypass_ids_json"]),
-            "cancel_requested": bool(r["cancel_requested"]), "flagged": bool(r["flagged"]), "created_at": r["created_at"],
+            "cancel_requested": bool(r["cancel_requested"]), "fresh": bool(r["fresh"]), "flagged": bool(r["flagged"]),
+            "created_at": r["created_at"],
             "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"], "progress": run_progress(r)}
 
 
@@ -697,17 +698,17 @@ def _input_states(workflow):
 
 
 def _insert_run(conn, actor, workflow, version, runner, participant, library_ids, key, trigger, params, bypass_ids,
-                supersedes=None, attempt=1):
+                supersedes=None, attempt=1, fresh=False):
     cur = conn.execute(
         "INSERT INTO workflow_run(workflow, version, runner, participant_id, attempt, idempotency_key, trigger, "
-        "params_json, bypass_ids_json, supersedes, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "params_json, bypass_ids_json, supersedes, fresh, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (workflow, version, runner, participant, attempt, key, trigger, json.dumps(params, sort_keys=True),
-         json.dumps(bypass_ids), supersedes, actor))
+         json.dumps(bypass_ids), supersedes, 1 if fresh else 0, actor))
     for lid in sorted(set(library_ids)):
         conn.execute("INSERT INTO workflow_run_input(run_id, library_id) VALUES (?,?)", (cur.lastrowid, lid))
     _audit(conn, "workflow_run", fmt("r", cur.lastrowid), "insert", actor,
            after={"workflow": workflow, "version": version, "participant": participant, "inputs": sorted(set(library_ids)),
-                  "trigger": trigger, "attempt": attempt, "bypass_ids": bypass_ids})
+                  "trigger": trigger, "attempt": attempt, "bypass_ids": bypass_ids, **({"fresh": True} if fresh else {})})
     return cur.lastrowid
 
 
@@ -927,6 +928,7 @@ def task_dict(conn, t):
         subject["workflow"] = t["subject_workflow"]
     return {"task_id": fmt("t", t["id"]), "kind": t["kind"], "subject": subject, "dedupe_key": t["dedupe_key"],
             "state": t["state"], "assignees": assignees(conn, json.loads(t["assignee_roles"])), "created": t["created"],
+            "owner": t["owner"], "snoozed_until": t["snoozed_until"],
             "closed": t["closed"], "reminders_sent": t["reminders_sent"], "last_reminded_at": t["last_reminded_at"]}
 
 
@@ -1062,26 +1064,48 @@ def claim_notification(conn, body, base_url):
     n = _row(conn, "SELECT * FROM notification WHERE dedupe_key=?", (body["dedupe_key"],))
     if n:
         return notification_dict(conn, n), False
-    fields = body["fields"]
+    nid = _record_notification(conn, body["template"], tpl, body["dedupe_key"], body["fields"], base_url, WORKER)
+    return notification_dict(conn, _row(conn, "SELECT * FROM notification WHERE id=?", (nid,))), True
+
+
+def _mentions(conn, tpl, fields):
+    """Slack ids for the template's mention roles. task_owner: the task's owner, or its assignees when it has none."""
     users = set()
     for role in tpl.get("mention") or []:
-        if role == "task_assignees":
+        if role in ("task_assignees", "task_owner"):
             t = _row(conn, "SELECT * FROM task WHERE id=?", (parse("t", fields["task_id"]),))
-            users.update(assignees(conn, json.loads(t["assignee_roles"])) if t else [])
+            if t is None:
+                continue
+            if role == "task_owner" and t["owner"]:
+                users.add(t["owner"])
+            else:
+                users.update(assignees(conn, json.loads(t["assignee_roles"])))
         else:
             users.update(assignees(conn, [role]))
-    mentions = sorted({r["slack_user_id"] for r in conn.execute(
+    if not users:
+        return []
+    ids = {r["slack_user_id"] for r in conn.execute(
         "SELECT slack_user_id FROM account WHERE active=1 AND slack_user_id IS NOT NULL AND username IN (%s)"
-        % ",".join("?" * len(users)), sorted(users))} if users else set())
-    mentions = [m for m in mentions if _is("slack_user", m)]
+        % ",".join("?" * len(users)), sorted(users))}
+    return [m for m in sorted(ids) if _is("slack_user", m)]
+
+
+def _record_notification(conn, name, tpl, dedupe_key, fields, base_url, actor):
+    """Insert a claimed notice; returns its id. The worker posts claimed notices (its own at once, the LIMS's from
+    GET /api/notifications?state=claimed)."""
     thread_key = tpl["thread"].format(**fields)
     link = base_url.rstrip("/") + tpl["link"].format(**fields)
     cur = conn.execute("INSERT INTO notification(template, dedupe_key, fields_json, mentions_json, thread_key, link) "
-                       "VALUES (?,?,?,?,?,?)", (body["template"], body["dedupe_key"], json.dumps(fields, sort_keys=True),
-                                                json.dumps(mentions), thread_key, link))
-    _audit(conn, "notification", fmt("n", cur.lastrowid), "insert", WORKER,
-           after={"template": body["template"], "dedupe_key": body["dedupe_key"]})
-    return notification_dict(conn, _row(conn, "SELECT * FROM notification WHERE id=?", (cur.lastrowid,))), True
+                       "VALUES (?,?,?,?,?,?)", (name, dedupe_key, json.dumps(fields, sort_keys=True),
+                                                json.dumps(_mentions(conn, tpl, fields)), thread_key, link))
+    _audit(conn, "notification", fmt("n", cur.lastrowid), "insert", actor, after={"template": name, "dedupe_key": dedupe_key})
+    return cur.lastrowid
+
+
+def list_notifications(conn, state):
+    if state != "claimed":
+        raise Invalid("state must be claimed")
+    return [notification_dict(conn, n) for n in conn.execute("SELECT * FROM notification WHERE state='claimed' ORDER BY id")]
 
 
 def report_notification(conn, notification_id, body):
@@ -1561,6 +1585,8 @@ def _undo_association(conn, d, actor):
 
     def drop_tasks(kind, ids):
         for i in ids:
+            conn.execute("DELETE FROM task_note WHERE task_id IN (SELECT id FROM task WHERE subject_type=? AND subject_id=?)",
+                         (kind, str(i)))
             counts["tasks"] += conn.execute("DELETE FROM task WHERE subject_type=? AND subject_id=?", (kind, str(i))).rowcount
     for lib in libs:
         if lib["sample_id"]:
@@ -1730,8 +1756,9 @@ def launch_run(conn, user, participant, workflow, reason, library_ids=None):
     return run_dict(conn, _run_row(conn, rid))
 
 
-def retry_run(conn, run_id, user):
-    """The next attempt of a failed or cancelled run: same inputs, same key."""
+def retry_run(conn, run_id, user, fresh=False):
+    """The next attempt of a failed or cancelled run: same inputs, same key. It resumes the attempt before it
+    (the worker runs it in that attempt's engine project, reusing finished tasks) unless fresh: from scratch."""
     r = _run_row(conn, run_id)
     if r["state"] not in ("failed", "cancelled"):
         raise Conflict("only a failed or cancelled run can be retried")
@@ -1745,7 +1772,7 @@ def retry_run(conn, run_id, user):
         raise Conflict("an input can no longer be used: " + ", ".join(bad))
     rid = _insert_run(conn, user, r["workflow"], r["version"], r["runner"], r["participant_id"], ids, r["idempotency_key"],
                       "retry", json.loads(r["params_json"]), json.loads(r["bypass_ids_json"]), supersedes=r["supersedes"],
-                      attempt=r["attempt"] + 1)
+                      attempt=r["attempt"] + 1, fresh=bool(fresh))
     return run_dict(conn, _run_row(conn, rid))
 
 
@@ -1762,8 +1789,121 @@ def cancel_run(conn, run_id, user, reason=None):
 
 
 def close_task(conn, task_id, user, reason=None):
-    """A person closes a task they have dealt with."""
+    """A person closes a task they have dealt with. The reason, if any, is kept as a note and in the audit log."""
     t = _task_row(conn, task_id)
     if t["state"] == "closed":
         return task_dict(conn, t)
-    return update_task(conn, task_id, {"state": "closed"}, actor=user)
+    reason = (reason or "").strip()[:TASK_NOTE_MAX] or None
+    stamp = now()
+    conn.execute("UPDATE task SET state='closed', closed=?, closed_by=? WHERE id=?", (stamp, user, t["id"]))
+    _audit(conn, "task", fmt("t", t["id"]), "close", user, before={"state": "open"},
+           after={"state": "closed", "closed": stamp, "closed_by": user}, reason=reason)
+    if reason:
+        conn.execute("INSERT INTO task_note(task_id, username, body) VALUES (?,?,?)", (t["id"], user, "Closed: " + reason))
+    return task_dict(conn, _task_row(conn, t["id"]))
+
+
+TASK_NOTE_MAX = 2000
+TASK_PING_MINUTES = 60                 # a person can ping a task at most this often
+SNOOZE_MAX_HOURS = 30 * 24
+
+
+def _open_task(conn, task_id):
+    t = _task_row(conn, task_id)
+    if t["state"] != "open":
+        raise Conflict("the task is closed")
+    return t
+
+
+def _task_fields(t):
+    return {"task_id": fmt("t", t["id"]), "kind": t["kind"]}
+
+
+def _task_notice(conn, t, name, actor, base_url):
+    tid = fmt("t", t["id"])
+    n = _row(conn, "SELECT count(*) AS n FROM notification WHERE template=? AND thread_key=?", (name, f"task:{tid}"))["n"]
+    tpl = templates()["templates"][name]
+    fields = _task_fields(t)
+    problems = _check_fields(tpl, fields)
+    if problems:
+        raise Invalid(problems)
+    return _record_notification(conn, name, tpl, f"{name}:{tid}:{n + 1}", fields, base_url, actor)
+
+
+def task_owners(conn):
+    """People a task can be assigned to: active accounts that can act on tasks."""
+    return [r["username"] for r in conn.execute(
+        "SELECT username FROM account WHERE active=1 AND role IN ('admin','user') ORDER BY username")]
+
+
+def assign_task(conn, task_id, user, owner, base_url):
+    """Give an open task to a person (owner) or to nobody (owner empty). Mentions the new owner in Slack, unless
+    they took it themselves."""
+    t = _open_task(conn, task_id)
+    owner = (owner or "").strip() or None
+    if owner is not None and owner not in task_owners(conn):
+        raise Invalid("owner must be an active account that can act on tasks (admin or user)")
+    if owner == t["owner"]:
+        return task_dict(conn, t)
+    conn.execute("UPDATE task SET owner=? WHERE id=?", (owner, t["id"]))
+    _audit(conn, "task", fmt("t", t["id"]), "update", user, before={"owner": t["owner"]}, after={"owner": owner})
+    t = _task_row(conn, t["id"])
+    if owner is not None and owner != user:
+        _task_notice(conn, t, "task_assigned", user, base_url)
+    return task_dict(conn, t)
+
+
+def snooze_task(conn, task_id, user, hours, reason=None):
+    """Hide an open task from the Queue, and from reminders, for some hours. hours 0 or empty wakes it."""
+    t = _open_task(conn, task_id)
+    if hours in (None, "", 0, "0"):
+        until = None
+    else:
+        try:
+            h = int(hours)
+        except (TypeError, ValueError):
+            raise Invalid("hours must be a whole number")
+        if not 1 <= h <= SNOOZE_MAX_HOURS:
+            raise Invalid(f"hours must be between 1 and {SNOOZE_MAX_HOURS}")
+        until = (datetime.now(timezone.utc) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reason = (reason or "").strip()[:TASK_NOTE_MAX] or None
+    conn.execute("UPDATE task SET snoozed_until=? WHERE id=?", (until, t["id"]))
+    _audit(conn, "task", fmt("t", t["id"]), "update", user, before={"snoozed_until": t["snoozed_until"]},
+           after={"snoozed_until": until}, reason=reason)
+    if reason:
+        conn.execute("INSERT INTO task_note(task_id, username, body) VALUES (?,?,?)",
+                     (t["id"], user, (f"Snoozed until {until}: " if until else "Woken: ") + reason))
+    return task_dict(conn, _task_row(conn, t["id"]))
+
+
+def add_task_note(conn, task_id, user, body):
+    t = _task_row(conn, task_id)
+    body = (body or "").strip() if isinstance(body, str) else ""
+    if not body:
+        raise Invalid("write a note")
+    if len(body) > TASK_NOTE_MAX:
+        raise Invalid(f"a note is at most {TASK_NOTE_MAX} characters")
+    cur = conn.execute("INSERT INTO task_note(task_id, username, body) VALUES (?,?,?)", (t["id"], user, body))
+    _audit(conn, "task_note", str(cur.lastrowid), "insert", user, after={"task": fmt("t", t["id"])})
+    return {"task_id": fmt("t", t["id"]), "notes": task_notes(conn, t["id"])}
+
+
+def task_notes(conn, task_id):
+    return [{"username": r["username"], "body": r["body"], "created": r["created"]} for r in conn.execute(
+        "SELECT * FROM task_note WHERE task_id=? ORDER BY id", (task_id,))]
+
+
+def ping_task(conn, task_id, user, base_url):
+    """Mention the task's owner (or its assignees) in Slack now. At most once per TASK_PING_MINUTES per task."""
+    t = _open_task(conn, task_id)
+    tid = fmt("t", t["id"])
+    last = _row(conn, "SELECT created_at FROM notification WHERE template='task_ping' AND thread_key=? ORDER BY id DESC LIMIT 1",
+                (f"task:{tid}",))
+    if last:
+        nxt = datetime.fromisoformat(last["created_at"].replace("Z", "+00:00")) + timedelta(minutes=TASK_PING_MINUTES)
+        if nxt > datetime.now(timezone.utc):
+            raise Conflict(f"this task was pinged at {last['created_at'][11:16]} UTC; ping it again after "
+                           f"{nxt.strftime('%H:%M')} UTC")
+    nid = _task_notice(conn, t, "task_ping", user, base_url)
+    _audit(conn, "task", tid, "ping", user, after={"notification": fmt("n", nid)})
+    return task_dict(conn, t)

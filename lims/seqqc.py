@@ -204,7 +204,15 @@ def chart_rows(conn):
         "s.material_code, s.fraction_code, s.specimen_code, s.serial FROM seq_qc q JOIN sample s ON s.sample_id = q.sample_id "
         "LEFT JOIN data_file f ON f.id = q.data_file_id WHERE s.deleted_at IS NULL ORDER BY q.recorded_at, q.id").fetchall()
     checks = _checks_by_qc(conn, [r["id"] for r in rows])
-    # a whole-library row has no file: take assay/platform from the tube's files when they agree
+    # a whole-library row has no file. Its library (library_name L<id>, as automated QC names it) has a type that
+    # fixes assay and platform; otherwise take them from the tube's files when they agree
+    from .automation import library_types
+    types = library_types()
+    lib_ap = {}
+    for l in conn.execute("SELECT id, library_type FROM library WHERE library_type IS NOT NULL"):
+        t = types.get(l["library_type"])
+        if t:
+            lib_ap[f"L{l['id']}"] = (t.get("assay"), t.get("platform"))
     tube_ap = {}
     for t in conn.execute("SELECT sample_id, assay_code, platform_code FROM data_file WHERE deleted_at IS NULL"):
         tube_ap.setdefault(t["sample_id"], set()).add((t["assay_code"], t["platform_code"]))
@@ -216,6 +224,8 @@ def chart_rows(conn):
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 m[k] = v
         assay, platform = r["f_assay"], r["f_platform"]
+        if assay is None and platform is None and r["library_name"] in lib_ap:
+            assay, platform = lib_ap[r["library_name"]]
         if assay is None and platform is None and len(tube_ap.get(r["sample_id"], ())) == 1:
             assay, platform = next(iter(tube_ap[r["sample_id"]]))
         key = (r["sample_id"], r["data_file_id"], r["library_name"], r["workflow_id"])

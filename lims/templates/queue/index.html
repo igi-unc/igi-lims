@@ -4,6 +4,7 @@
 {%- if x.lims_number -%}<a class="pl st-{{ x.state }}" href="{{ url_for('main.go', q=x.lims_number) }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</a>
 {%- else -%}<span class="pl st-{{ x.state }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</span>{%- endif -%}
 {%- endmacro %}
+{% from "queue/_task.html" import about, owner, kind_action, manage, close_form %}
 {% set can_act = g.user.role in ('admin', 'user') %}
 {% block content %}
 <div class="card">
@@ -16,7 +17,7 @@
 </div>
 
 {% for d in q.deliveries %}
-<div class="card qd" data-delivery="{{ d.delivery_id }}" data-proposals="{{ d.proposals }}">
+<div class="card qd" id="delivery-{{ d.delivery_id }}" data-delivery="{{ d.delivery_id }}" data-proposals="{{ d.proposals }}">
 <h2>Confirm delivery <code>{{ d.delivery_id }}</code></h2>
 <p class="muted small">{{ d.vendor }} · <code class="wrap">{{ d.folder }}</code> · every file arrived and matched its checksum {{ d.waiting }} ago
 · {{ d.reads_files }} reads file{{ 's' if d.reads_files != 1 }}{% if d.participants %} for {{ d.participants|join(', ') }}{% endif %}{% if d.other_files %} · {{ d.other_files }} other file{{ 's' if d.other_files != 1 }} (manifests, reports) need nothing{% endif %}.</p>
@@ -55,7 +56,7 @@
 {% endfor %}
 
 {% if q.blocked %}
-<div class="card">
+<div class="card" id="blocked">
 <h2>Blocked libraries</h2>
 <p class="muted small">A library is blocked when its QC result or identity check failed. Admitting it records a bypass with your reason; the recorded result is kept. Withdrawing it takes it out of every future run and flags the runs that used it; its files stay in the data bucket.</p>
 <table class="compact">
@@ -88,25 +89,44 @@
 </div>
 {% endif %}
 
-{% if q.tasks %}
-<div class="card">
+{% if q.tasks or q.snoozed %}
+<div class="card" id="tasks">
 <h2>Open tasks</h2>
-<table class="compact">
-<thead><tr><th>Task</th><th>Kind</th><th>About</th><th>Assigned to</th><th>Open for</th>{% if can_act %}<th></th>{% endif %}</tr></thead>
+<p class="muted small">Go to the page where each one is fixed, or use the action beside it. Assign a task to name who is on it (Slack mentions them), snooze it while you wait for someone, and close it with what was done. Notes and the task's history are on its page.</p>
+{% if q.tasks %}
+<table class="compact qt-table">
+<thead><tr><th>Task</th><th>Kind</th><th>About</th><th>Owner</th><th>Open for</th>{% if can_act %}<th>Actions</th>{% endif %}</tr></thead>
 <tbody>
 {% for t in q.tasks %}
-<tr>
-  <td><code>{{ t.task_id }}</code></td>
+<tr id="task-{{ t.task_id }}">
+  <td><a href="{{ url_for('tasks.detail', tid=t.task_id) }}"><code>{{ t.task_id }}</code></a>{% if t.notes %}<br><a class="small" href="{{ url_for('tasks.detail', tid=t.task_id) }}#notes">{{ t.notes }} note{{ '' if t.notes == 1 else 's' }}</a>{% endif %}</td>
   <td>{{ t.kind|replace('_', ' ') }}</td>
-  <td>{{ t.subject.type }} <code>{{ t.subject.id }}</code>{% if t.subject.workflow %} ({{ t.subject.workflow }}){% endif %}
-    {% if t.run %}<br><span class="small">{{ t.run.workflow }} for {{ t.run.participant }}, attempt {{ t.run.attempt }}, {{ t.run.state }}{% if t.run.detail_code %}: <code>{{ t.run.detail_code }}</code>{% endif %}</span>
-    {% if t.run.message %}<br><span class="small muted wrap">{{ t.run.message[:200] }}</span>{% endif %}{% endif %}</td>
-  <td class="small">{{ t.assignees|join(', ') or '—' }}</td>
+  <td>{{ about(t) }}</td>
+  <td class="small">{{ owner(t) }}</td>
   <td class="small">{{ t.waiting }}</td>
-  {% if can_act %}<td>{% if t.run and t.run.retryable %}<button type="button" class="small qr" data-run="{{ t.subject.id }}" data-task="{{ t.task_id }}">Retry run</button> {% endif %}<form class="qt qinline" data-task="{{ t.task_id }}"><input name="reason" placeholder="what was done (optional)" size="26"> <button type="submit" class="small secondary">Close</button></form></td>{% endif %}
+  {% if can_act %}<td>{{ kind_action(t) }}{{ close_form(t) }}
+    <details class="qt-more"><summary class="small">Assign, snooze, ping…</summary>{{ manage(t, q.owners) }}</details></td>{% endif %}
 </tr>
 {% endfor %}
 </tbody></table>
+{% else %}<p class="muted small">No open tasks need anyone now.</p>{% endif %}
+{% if q.snoozed %}
+<details class="qt-snoozed"><summary class="small">{{ q.snoozed|length }} snoozed task{{ '' if q.snoozed|length == 1 else 's' }}</summary>
+<table class="compact">
+<thead><tr><th>Task</th><th>Kind</th><th>About</th><th>Owner</th><th>Back at</th>{% if can_act %}<th></th>{% endif %}</tr></thead>
+<tbody>
+{% for t in q.snoozed %}
+<tr id="task-{{ t.task_id }}">
+  <td><a href="{{ url_for('tasks.detail', tid=t.task_id) }}"><code>{{ t.task_id }}</code></a></td>
+  <td>{{ t.kind|replace('_', ' ') }}</td><td>{{ about(t) }}</td><td class="small">{{ owner(t) }}</td>
+  <td class="small"><time datetime="{{ t.snoozed_until }}">{{ t.snoozed_until[:10] }} {{ t.snoozed_until[11:16] }} UTC</time></td>
+  {% if can_act %}<td><form class="qa qinline" data-url="{{ url_for('automation.snooze_task', tid=t.task_id) }}" data-done="Task {{ t.task_id }} is back in the queue.">
+    <input type="hidden" name="hours" value="0"><button type="submit" class="small secondary">Wake now</button></form></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody></table>
+</details>
+{% endif %}
 </div>
 {% endif %}
 
@@ -118,7 +138,7 @@
 <thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Reads files</th><th>Last upload</th>{% if can_act %}<th></th>{% endif %}</tr></thead>
 <tbody>
 {% for x in q.from_vendor %}
-<tr>
+<tr id="delivery-{{ x.delivery_id }}">
   <td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td>
   <td class="num">{{ x.reads_files }}</td><td class="small">{{ x.waiting }} ago</td>
   {% if can_act %}<td><details><summary class="small">Close unverified…</summary>
@@ -138,7 +158,7 @@
 <thead><tr><th>Delivery</th><th>Vendor</th><th>Folder</th><th class="num">Checksums checked</th><th class="num">Being checked</th><th>Last upload</th></tr></thead>
 <tbody>
 {% for x in q.arriving %}
-<tr>
+<tr id="delivery-{{ x.delivery_id }}">
   <td><code>{{ x.delivery_id }}</code></td><td>{{ x.vendor }}</td><td><code class="wrap">{{ x.folder }}</code></td>
   <td class="num">{{ x.checked }} of {{ x.listed }}{% if x.mismatch %} <span class="st-blocked">({{ x.mismatch }} mismatched)</span>{% endif %}</td>
   <td class="num">{{ x.checking }}</td><td class="small">{{ x.waiting }} ago</td>

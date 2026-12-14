@@ -3,6 +3,8 @@
 Read-only. Built from the automation records (deliveries, libraries, runs, tasks); nothing here changes them.
 """
 import json
+
+from flask import current_app
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -143,16 +145,21 @@ def run_page(conn, rid, now=None):
     r = A._run_row(conn, rid)
     view = _run_view(r, _inputs(conn, [r["id"]]), now)
     header, rows = parse_manifest(r["manifest"])
-    attempts = conn.execute("SELECT id, attempt, state, created_at, ended, detail_code FROM workflow_run "
+    attempts = conn.execute("SELECT id, attempt, state, created_at, ended, detail_code, fresh FROM workflow_run "
                             "WHERE idempotency_key=? ORDER BY attempt", (r["idempotency_key"],)).fetchall()
     view.update({"manifest_header": header, "manifest_rows": rows, "manifest_text": r["manifest"],
                  "batch_job_id": r["batch_job_id"], "workflows_uri": r["workflows_uri"], "results_uri": r["results_uri"],
                  "bypass_ids": json.loads(r["bypass_ids_json"]), "created_by": r["created_by"],
                  "attempts": [{"run_id": A.fmt("r", a["id"]), "attempt": a["attempt"], "state": a["state"],
-                               "created_at": a["created_at"], "ended": a["ended"], "detail_code": a["detail_code"]}
+                               "created_at": a["created_at"], "ended": a["ended"], "detail_code": a["detail_code"],
+                               "fresh": bool(a["fresh"])}
                               for a in attempts],
                  "results_url": _console_url(r["results_uri"]), "workflows_url": _console_url(r["workflows_uri"]),
-                 "retention_days": (A.workflow_config().get("limits") or {}).get("workflows_bucket_retention_days")})
+                 "retention_days": (A.workflow_config().get("limits") or {}).get("workflows_bucket_retention_days"),
+                 "live": bool(current_app.config.get("RUN_FILES")),
+                 "fresh": bool(r["fresh"]),
+                 "cancellable": r["state"] in ("queued", "running") and not r["cancel_requested"],
+                 "retryable": r["state"] in ("failed", "cancelled") and attempts[-1]["attempt"] == r["attempt"]})
     return view
 
 
@@ -246,9 +253,65 @@ def queue_count(conn):
     n = 0
     for sql in ("SELECT count(*) AS n FROM delivery WHERE state='awaiting_association'",
                 "SELECT count(*) AS n FROM library WHERE state='blocked'",
-                "SELECT count(*) AS n FROM task WHERE state='open'"):
-        n += conn.execute(sql).fetchone()["n"]
+                "SELECT count(*) AS n FROM task WHERE state='open' AND (snoozed_until IS NULL OR snoozed_until <= ?)"):
+        n += conn.execute(sql, (A.now(),) if "snoozed_until" in sql else ()).fetchone()["n"]
     return n
+
+
+def _go(label, endpoint, anchor="", **args):
+    return {"label": label, "endpoint": endpoint, "args": args, "anchor": anchor}
+
+
+def task_view(conn, t, now, types):
+    """A task dict plus how long it has waited, links to where it is fixed, and the action that fits its kind."""
+    t = dict(t)
+    t["waiting"] = duration((now - _parse(t["created"])).total_seconds())
+    t["go"], t["action"] = [], None
+    kind, subj = t["kind"], t["subject"]
+    if subj["type"] == "run":
+        r = conn.execute("SELECT * FROM workflow_run WHERE id=?", (A.parse("r", subj["id"]),)).fetchone()
+        t["go"].append(_go("Run page", "analysis.run", run_id=subj["id"]))
+        if r is not None:
+            newest = conn.execute("SELECT max(attempt) AS a FROM workflow_run WHERE idempotency_key=?",
+                                  (r["idempotency_key"],)).fetchone()["a"]
+            t["run"] = {"workflow": r["workflow"], "participant": r["participant_id"], "state": r["state"],
+                        "attempt": r["attempt"], "detail_code": r["detail_code"], "message": r["progress_message"],
+                        "retryable": r["state"] in ("failed", "cancelled") and newest == r["attempt"]}
+            t["go"].append(_go(r["participant_id"], "participants.detail", participant_id=r["participant_id"]))
+            if kind == "run_stale" and r["state"] in ("queued", "running"):
+                t["action"] = {"type": "cancel_run", "run_id": subj["id"]}
+    elif subj["type"] in ("delivery", "delivery_file"):
+        did = str(subj["id"]).split("/", 1)[0]
+        t["go"].append(_go(f"Delivery {did} in the Queue", "queue.index", anchor=f"#delivery-{did}"))
+        d = conn.execute("SELECT state FROM delivery WHERE id=?", (A.parse("d", did),)).fetchone()
+        if kind == "delivery_incomplete" and d is not None and d["state"] == "incomplete":
+            t["action"] = {"type": "close_delivery", "delivery_id": did}
+    elif subj["type"] == "library":
+        row = conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
+                           "WHERE l.id=?", (int(subj["id"]),)).fetchone()
+        if row is not None:
+            chip = _lib_chip(row["id"], row["output_id"], row["library_type"], row["state"], row["serial"], types)
+            t["library"] = chip
+            if chip["lims_number"]:
+                t["go"].append(_go(f"Tube {chip['lims_number']}", "main.go", q=chip["lims_number"]))
+            if row["participant_id"]:
+                t["go"].append(_go(row["participant_id"], "participants.detail", participant_id=row["participant_id"]))
+            if row["state"] == "blocked":
+                t["go"].append(_go("Blocked libraries", "queue.index", anchor="#blocked"))
+    elif subj["type"] == "participant":
+        pid = str(subj["id"])
+        t["go"].append(_go(pid, "participants.detail", participant_id=pid))
+        if kind == "duplicate_library_type":
+            code = t["dedupe_key"].rsplit(":", 1)[-1]
+            libs = [_lib_chip(r["id"], r["output_id"], r["library_type"], r["state"], r["serial"], types) for r in conn.execute(
+                "SELECT l.*, s.serial FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
+                "AND l.library_type=? AND l.state NOT IN ('submitted','proposed','withdrawn') ORDER BY l.id", (pid, code))]
+            if len(libs) > 1:
+                t["action"] = {"type": "withdraw", "library_type": code, "libraries": libs}
+    if kind == "missing_slack_id":
+        t["go"].append(_go("Users", "admin.users"))
+    t["snoozed"] = bool(t["snoozed_until"] and t["snoozed_until"] > now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return t
 
 
 GATE_LABELS = {"qc_status": "QC result", "same_person": "identity check"}
@@ -351,18 +414,52 @@ def queue(conn, now=None):
                         "participant": row["participant_id"], "failing": failing,
                         "why": ", ".join(f"{f['label']} {f['status']}" for f in failing) or "see the library",
                         "waiting": duration((now - _parse(row["state_changed_at"])).total_seconds())})
-    tasks = [A.task_dict(conn, t) for t in conn.execute("SELECT * FROM task WHERE state='open' ORDER BY id")]
-    for t in tasks:
-        t["waiting"] = duration((now - _parse(t["created"])).total_seconds())
-        if t["subject"]["type"] == "run" and t["kind"] in ("run_failed", "run_stale"):
-            r = conn.execute("SELECT * FROM workflow_run WHERE id=?", (A.parse("r", t["subject"]["id"]),)).fetchone()
-            if r is not None:
-                newest = conn.execute("SELECT max(attempt) AS a FROM workflow_run WHERE idempotency_key=?",
-                                      (r["idempotency_key"],)).fetchone()["a"]
-                t["run"] = {"workflow": r["workflow"], "participant": r["participant_id"], "state": r["state"],
-                            "attempt": r["attempt"], "detail_code": r["detail_code"], "message": r["progress_message"],
-                            "retryable": r["state"] in ("failed", "cancelled") and newest == r["attempt"]}
+    every = [task_view(conn, A.task_dict(conn, t), now, types) for t in conn.execute("SELECT * FROM task WHERE state='open' ORDER BY id")]
+    notes = {r["task_id"]: r["n"] for r in conn.execute(
+        "SELECT task_id, count(*) AS n FROM task_note n JOIN task t ON t.id = n.task_id WHERE t.state='open' GROUP BY task_id")}
+    for t in every:
+        t["notes"] = notes.get(A.parse("t", t["task_id"]), 0)
+    tasks = [t for t in every if not t["snoozed"]]
+    snoozed = [t for t in every if t["snoozed"]]
     return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
             "arriving": arriving,
-            "blocked": blocked, "tasks": tasks,
+            "blocked": blocked, "tasks": tasks, "snoozed": snoozed, "owners": A.task_owners(conn),
             "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}
+
+
+# ------------------------------------------------------------------ one task (Slack links here: /tasks/<id>)
+
+NOTICE_STATES = {"claimed": "waiting to be posted", "sent": "posted", "failed": "could not be posted"}
+
+
+def task_page(conn, task_id, now=None):
+    now = now or datetime.now(timezone.utc)
+    row = conn.execute("SELECT * FROM task WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        raise A.NotFound("no such task")
+    t = task_view(conn, A.task_dict(conn, row), now, A.library_types())
+    tid = t["task_id"]
+    t.update(roles=json.loads(row["assignee_roles"]), created_by=row["created_by"], closed_by=row["closed_by"])
+    notices = [{"template": n["template"].replace("_", " "), "state": NOTICE_STATES.get(n["state"], n["state"]),
+                "sent": n["state"] == "sent", "created": n["created_at"], "mentions": len(json.loads(n["mentions_json"]))}
+               for n in conn.execute("SELECT * FROM notification WHERE thread_key=? ORDER BY id", (f"task:{tid}",))]
+    history = []
+    for a in conn.execute("SELECT * FROM audit_log WHERE table_name='task' AND record_id=? ORDER BY id", (tid,)):
+        after = json.loads(a["after_json"]) if a["after_json"] else {}
+        if a["action"] == "insert":
+            what = "opened"
+        elif a["action"] == "close":
+            what = "closed"
+        elif a["action"] == "ping":
+            what = "pinged on Slack"
+        elif "owner" in after:
+            what = f"assigned to {after['owner']}" if after["owner"] else "unassigned"
+        elif "snoozed_until" in after:
+            what = f"snoozed until {after['snoozed_until'][:16].replace('T', ' ')} UTC" if after["snoozed_until"] else "woken"
+        elif "reminders_sent" in after:
+            what = f"reminder {after['reminders_sent']} sent"
+        else:
+            what = a["action"]
+        history.append({"ts": a["ts"], "username": a["username"], "what": what, "reason": a["reason"]})
+    return {"task": t, "notes": A.task_notes(conn, task_id), "notices": notices, "history": history,
+            "owners": A.task_owners(conn)}

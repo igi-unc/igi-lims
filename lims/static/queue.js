@@ -168,6 +168,8 @@
        function (f) { return "Library L" + f.getAttribute("data-library") + " withdrawn; your reason is recorded."; });
   wire("form.qt", function (f) { return "/tasks/" + f.getAttribute("data-task") + "/close"; },
        function (f) { return "Task " + f.getAttribute("data-task") + " closed."; });
+  // Assign, take, snooze, wake, ping, cancel a run, add a note: the form names its route and its success message.
+  wire("form.qa", function (f) { return f.getAttribute("data-url"); }, function (f) { return f.getAttribute("data-done"); });
   wire("form.qv", function (f) { return "/deliveries/" + f.getAttribute("data-delivery") + "/close"; },
        function (f) { return "Delivery " + f.getAttribute("data-delivery") + " closed without full verification."; });
 })();

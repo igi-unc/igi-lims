@@ -7,8 +7,9 @@ is recorded in the audit log, a bypass also as a bypass row. The forms that call
 """
 import functools
 import json
+import os
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 from .. import automation as A
 from ..auth import admin_required, writer_required
@@ -30,6 +31,11 @@ def _input():
         except ValueError:
             raise A.Invalid("payload is not JSON")
     return d
+
+
+def _base_url():
+    """The LIMS address for links in Slack notices (as POST /api/notifications uses)."""
+    return os.environ.get("LIMS_PUBLIC_URL") or current_app.config.get("PUBLIC_URL") or request.url_root
 
 
 def action(view):
@@ -131,7 +137,11 @@ def launch_run(conn, user, d):
 @writer_required
 @action
 def retry_run(conn, user, d, rid):
-    return A.retry_run(conn, A.parse("r", rid), user)
+    """{fresh?}: true starts from scratch; otherwise the retry resumes the attempt before it."""
+    fresh = d.get("fresh")
+    if fresh not in (None, True, False, "true", "false", "1", "0", ""):
+        raise A.Invalid("fresh must be true or false")
+    return A.retry_run(conn, A.parse("r", rid), user, fresh=fresh in (True, "true", "1"))
 
 
 @bp.route("/runs/<rid>/cancel", methods=("POST",))
@@ -146,3 +156,33 @@ def cancel_run(conn, user, d, rid):
 @action
 def close_task(conn, user, d, tid):
     return A.close_task(conn, A.parse("t", tid), user, d.get("reason"))
+
+
+@bp.route("/tasks/<tid>/assign", methods=("POST",))
+@writer_required
+@action
+def assign_task(conn, user, d, tid):
+    """{owner}: a username, or empty for nobody. "Take it" sends the user's own name."""
+    return A.assign_task(conn, A.parse("t", tid), user, d.get("owner"), _base_url())
+
+
+@bp.route("/tasks/<tid>/snooze", methods=("POST",))
+@writer_required
+@action
+def snooze_task(conn, user, d, tid):
+    """{hours, reason?}: hide the task for that many hours; 0 wakes it."""
+    return A.snooze_task(conn, A.parse("t", tid), user, d.get("hours"), d.get("reason"))
+
+
+@bp.route("/tasks/<tid>/notes", methods=("POST",))
+@writer_required
+@action
+def add_task_note(conn, user, d, tid):
+    return A.add_task_note(conn, A.parse("t", tid), user, d.get("body"))
+
+
+@bp.route("/tasks/<tid>/ping", methods=("POST",))
+@writer_required
+@action
+def ping_task(conn, user, d, tid):
+    return A.ping_task(conn, A.parse("t", tid), user, _base_url())

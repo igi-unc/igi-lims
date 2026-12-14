@@ -69,7 +69,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
   <td><a href="{{ url_for('analysis.run', run_id=r.run_id) }}"><code>{{ r.run_id }}</code></a>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
   <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td>
   <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
-  <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
+  <td><div class="pl-grid">{% for x in r.inputs %}{{ lib(x) }}{% endfor %}</div></td>
   <td>{{ run_state(r) }}{% if r.cancel_requested %} <span class="tag warn">cancel requested</span>{% endif %}{% if r.flagged %} <span class="tag warn" title="an input library was withdrawn or blocked after launch">flagged</span>{% endif %}</td>
   <td class="pd-prog">
     {% if r.state == 'queued' %}<span class="muted small">waiting to start</span>
@@ -119,7 +119,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
   <td><a href="{{ url_for('analysis.run', run_id=r.run_id) }}"><code>{{ r.run_id }}</code></a>{% if r.attempt > 1 %} <span class="muted small">attempt {{ r.attempt }}</span>{% endif %}</td>
   <td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span></td>
   <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
-  <td>{% for x in r.inputs %}{{ lib(x) }} {% endfor %}</td>
+  <td><div class="pl-grid">{% for x in r.inputs %}{{ lib(x) }}{% endfor %}</div></td>
   <td>{{ run_state(r) }}{% if r.detail_code %} <span class="muted small">{{ r.detail_code|replace('_', ' ') }}</span>{% endif %}{% if r.flagged %} <span class="tag warn">flagged</span>{% endif %}</td>
   <td class="small">{{ r.elapsed }}</td>
   <td class="small"><time datetime="{{ r.ended }}">{{ (r.ended or '')[:16]|replace('T', ' ') }}</time>{% if r.logs_url %}<br>{{ logs_link(r) }}{% endif %}</td>
@@ -132,6 +132,13 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 // Stages: a click lists the stage's libraries below (kept in the URL hash, so the minute reload keeps it open);
 // hovering or focusing a stage with fewer than 10 libraries shows them in a small popover.
 (function () {
+  // Blocked sits directly below Eligible, wherever the stage widths put it.
+  function alignSide() {
+    var side = document.querySelector(".pd-side"), el = document.querySelector('.pd-flow [data-stage="eligible"]');
+    if (side && el) side.style.paddingLeft = (el.getBoundingClientRect().left - side.getBoundingClientRect().left + side.scrollLeft) + "px";
+  }
+  alignSide();
+  window.addEventListener("resize", alignSide);
   var boxes = document.querySelectorAll(".pd-stage");
   function open(k) {
     boxes.forEach(function (b) { b.setAttribute("aria-expanded", b.dataset.stage === k ? "true" : "false"); });

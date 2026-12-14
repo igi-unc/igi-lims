@@ -161,6 +161,12 @@ def patch_task(conn, tid):
     return jsonify(A.update_task(conn, A.parse("t", tid), _body()))
 
 
+@bp.route("/notifications")
+@worker_token
+def list_notifications(conn):
+    return jsonify({"notifications": A.list_notifications(conn, request.args.get("state"))})
+
+
 @bp.route("/notifications", methods=("POST",))
 @worker_token
 def claim_notification(conn):
