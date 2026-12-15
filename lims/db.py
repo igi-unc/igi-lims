@@ -270,7 +270,10 @@ def _migrate(conn):
 ADDED_COLUMNS = [("account", "slack_user_id", "TEXT"), ("data_file", "library_id", "INTEGER"),
                  ("participant", "hla_alleles", "TEXT"), ("participant", "hla_source", "TEXT"),
                  ("workflow_run", "manifest", "TEXT"), ("task", "owner", "TEXT"), ("task", "snoozed_until", "TEXT"),
-                 ("workflow_run", "fresh", "INTEGER NOT NULL DEFAULT 0")]
+                 ("workflow_run", "fresh", "INTEGER NOT NULL DEFAULT 0"),
+                 ("participant", "hla_class_ii_alleles", "TEXT"), ("participant", "sex", "TEXT"),
+                 ("participant", "sex_source", "TEXT"), ("participant", "tumor_type", "TEXT"),
+                 ("participant", "oncotree_code", "TEXT")]
 
 
 def _add_columns(conn):

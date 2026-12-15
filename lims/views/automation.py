@@ -133,6 +133,22 @@ def launch_run(conn, user, d):
     return A.launch_run(conn, user, d.get("participant"), d.get("workflow"), d.get("reason"), ids or None)
 
 
+@bp.route("/participants/<pid>/qc/rerun", methods=("POST",))
+@writer_required
+@action
+def rerun_qc(conn, user, d, pid):
+    """{reason, library_ids?}: re-run QC on these libraries (default: the blocked ones)."""
+    ids = d.get("library_ids")
+    if isinstance(ids, str):
+        tokens = ids.replace(",", " ").split()
+        if not all(x.isdigit() for x in tokens):
+            raise A.Invalid("library_ids must be library ids")
+        ids = [int(x) for x in tokens]
+    if ids is not None and not (isinstance(ids, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in ids)):
+        raise A.Invalid("library_ids must be a list of library ids")
+    return A.rerun_qc(conn, user, pid, d.get("reason"), ids or None)
+
+
 @bp.route("/runs/<rid>/retry", methods=("POST",))
 @writer_required
 @action

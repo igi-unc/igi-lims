@@ -3,7 +3,7 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 
 from ..auth import login_required, writer_required
 from ..db import get_db
-from .. import ids, audit, hla, samples as svc
+from .. import ids, audit, hla, samples as svc, automation as A
 from .helpers import codes, code_meaning_map
 
 bp = Blueprint("participants", __name__, url_prefix="/participants")
@@ -93,9 +93,55 @@ def detail(participant_id):
         (participant_id,)).fetchall()
     runs = conn.execute("SELECT id, workflow, version, state, attempt, created_at, ended FROM workflow_run "
                         "WHERE participant_id=? ORDER BY id DESC LIMIT 50", (participant_id,)).fetchall()
+    libraries = A.participant_libraries(conn, participant_id)["libraries"]
+    qc_active = conn.execute("SELECT 1 FROM workflow_run WHERE participant_id=? AND state IN ('queued','running') AND "
+                             "workflow IN (%s)" % ",".join("?" * len(A.qc_workflows()) or "''"),
+                             (participant_id, *A.qc_workflows())).fetchone() is not None
     return render_template("participants/detail.html", p=p, collections=collections, meanings=code_meaning_map(),
                            labels={c["collection_id"]: svc.collection_label(c) for c in collections},
-                           hla_alleles=hla.as_list(p["hla_alleles"]), runs=runs)
+                           hla_alleles=hla.as_list(p["hla_alleles"]), hla_ii=hla.as_list(p["hla_class_ii_alleles"]),
+                           runs=runs, libraries=libraries, qc_active=qc_active, rerun_states=A.RERUN_QC_STATES,
+                           sexes=SEXES)
+
+
+SEXES = ("female", "male", "unknown")
+_ONCOTREE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
+
+
+@bp.route("/<participant_id>/clinical", methods=("POST",))
+@writer_required
+def set_clinical(participant_id):
+    """Sex and tumor type, as recorded clinically. The automation compares the recorded sex with the sex QC reads
+    from each library's DNA; workflow runs carry both."""
+    conn = get_db()
+    p = conn.execute("SELECT * FROM participant WHERE participant_id=?", (participant_id,)).fetchone()
+    if p is None:
+        abort(404)
+    f = request.form
+    back = redirect(url_for("participants.detail", participant_id=participant_id) + "#clinical")
+    sex = (f.get("sex") or "").strip().lower() or None
+    source = (f.get("sex_source") or "").strip()[:200] or None
+    code = (f.get("oncotree_code") or "").strip().upper() or None
+    tumor = (f.get("tumor_type") or "").strip()[:200] or None
+    if sex is not None and sex not in SEXES:
+        flash("Not saved: sex must be female, male or unknown", "error")
+        return back
+    if sex in ("female", "male") and not source:
+        flash("Not saved: say where the recorded sex comes from (for example, the clinical record)", "error")
+        return back
+    if code is not None and not _ONCOTREE.match(code):
+        flash("Not saved: an OncoTree code is letters and digits, like LUAD or SKCM", "error")
+        return back
+    new = {"sex": sex, "sex_source": source if sex in ("female", "male") else None, "tumor_type": tumor,
+           "oncotree_code": code}
+    old = {k: p[k] for k in new}
+    if new != old:
+        conn.execute("UPDATE participant SET sex=:sex, sex_source=:sex_source, tumor_type=:tumor_type, "
+                     "oncotree_code=:oncotree_code WHERE participant_id=:pid", {**new, "pid": participant_id})
+        audit.log(conn, "participant", participant_id, "update", before=old, after=new)
+        conn.commit()
+        flash("Clinical details saved; QC results posted from now on compare the recorded sex", "ok")
+    return back
 
 
 @bp.route("/<participant_id>/hla", methods=("POST",))
@@ -113,14 +159,25 @@ def set_hla(participant_id):
     except ValueError as e:
         flash(f"HLA alleles not saved: {e}", "error")
         return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
+    try:
+        alleles_ii, notes_ii = hla.normalize_class_ii(f.get("alleles_ii", ""))
+    except ValueError as e:
+        flash(f"HLA alleles not saved: {e}", "error")
+        return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
+    notes += notes_ii
+    if alleles_ii and not alleles:
+        flash("HLA alleles not saved: give the class I alleles too (the workflows need all six to use the typing)", "error")
+        return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
     source = (f.get("source") or "").strip()[:200] or None
     if alleles and not source:
         flash("HLA alleles not saved: say where the typing comes from (for example, the clinical HLA lab report)", "error")
         return redirect(url_for("participants.detail", participant_id=participant_id) + "#hla")
-    new = {"hla_alleles": ",".join(alleles) or None, "hla_source": source if alleles else None}
+    new = {"hla_alleles": ",".join(alleles) or None, "hla_class_ii_alleles": ",".join(alleles_ii) or None,
+           "hla_source": source if alleles else None}
     old = {k: p[k] for k in new}
     if new != old:
-        conn.execute("UPDATE participant SET hla_alleles=:hla_alleles, hla_source=:hla_source WHERE participant_id=:pid",
+        conn.execute("UPDATE participant SET hla_alleles=:hla_alleles, hla_class_ii_alleles=:hla_class_ii_alleles, "
+                     "hla_source=:hla_source WHERE participant_id=:pid",
                      {**new, "pid": participant_id})
         audit.log(conn, "participant", participant_id, "update", before=old, after=new)
         conn.commit()

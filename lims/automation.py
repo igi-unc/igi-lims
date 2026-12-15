@@ -589,10 +589,13 @@ def participant_libraries(conn, participant_id):
                          "JOIN delivery d ON d.id = l.delivery_id WHERE s.participant_id=? AND l.state='proposed' "
                          "AND d.state <> 'associated'", (participant_id,))["n"]
     pa = _row(conn, "SELECT eligible_set_changed_at FROM participant_automation WHERE participant_id=?", (participant_id,))
-    hla_row = _row(conn, "SELECT hla_alleles FROM participant WHERE participant_id=?", (participant_id,))
+    p = _row(conn, "SELECT hla_alleles, hla_class_ii_alleles, sex, tumor_type, oncotree_code FROM participant "
+                   "WHERE participant_id=?", (participant_id,))
     return {"participant": participant_id, "libraries": [library_dict(conn, r) for r in libs], "pending_proposals": pending,
             "eligible_set_changed_at": pa["eligible_set_changed_at"] if pa else None,
-            "hla_alleles": [a for a in (hla_row["hla_alleles"] or "").split(",") if a] or None}
+            "hla_alleles": [a for a in (p["hla_alleles"] or "").split(",") if a] or None,
+            "hla_class_ii_alleles": [a for a in (p["hla_class_ii_alleles"] or "").split(",") if a] or None,
+            "sex": p["sex"], "tumor_type": p["tumor_type"], "oncotree_code": p["oncotree_code"]}
 
 
 def _flag_runs(conn, library_id, actor, why, skip_qc=False):
@@ -1753,6 +1756,60 @@ def launch_run(conn, user, participant, workflow, reason, library_ids=None):
                 (participant, workflow))
     rid = _insert_run(conn, user, workflow, wf["version"], wf["runner"], participant, ids, key, "manual", {},
                       sorted(set(input_bypasses)) + [bid], supersedes=prev["id"] if prev else None)
+    return run_dict(conn, _run_row(conn, rid))
+
+
+RERUN_QC_STATES = ("blocked", "eligible", "confirmed")
+
+
+def qc_workflows():
+    return [n for n, w in workflow_config()["workflows"].items() if w.get("trigger") == "on_confirmation"]
+
+
+def rerun_qc(conn, user, participant, reason, library_ids=None):
+    """A person re-runs QC on some of a participant's libraries: by default the blocked ones (with any confirmed
+    ones waiting for QC). The chosen libraries go back to confirmed and one fresh QC run over them is queued; the
+    worker gives it the participant's other libraries that passed QC as earlier identity profiles, so the same-person
+    check still compares against them. Libraries not chosen keep their verdicts."""
+    reason = _need_reason(reason)
+    wfs = workflow_config()["workflows"]
+    qc = qc_workflows()
+    if not qc:
+        raise Invalid("no QC workflow is configured")
+    workflow, wf = qc[0], wfs[qc[0]]
+    if _row(conn, "SELECT 1 FROM participant WHERE participant_id=? AND deleted_at IS NULL", (participant,)) is None:
+        raise NotFound("no such participant")
+    active = _row(conn, "SELECT id FROM workflow_run WHERE participant_id=? AND workflow=? AND state IN ('queued','running')",
+                  (participant, workflow))
+    if active:
+        raise Conflict(f"QC run {fmt('r', active['id'])} is still active for {participant}; wait for it or cancel it",
+                       existing_run_id=fmt("r", active["id"]))
+    libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
+                        "ORDER BY l.id", (participant,)).fetchall()
+    if library_ids:
+        wanted = set(library_ids)
+        chosen = [l for l in libs if l["id"] in wanted]
+        bad = sorted(wanted - {l["id"] for l in chosen})
+        problems = [f"L{x} is not a library of {participant}" for x in bad]
+        problems += [f"L{l['id']} is {l['state']}" for l in chosen if l["state"] not in RERUN_QC_STATES]
+        if problems:
+            raise Invalid(problems)
+        chosen += [l for l in libs if l["state"] == "confirmed" and l["id"] not in wanted]
+    else:
+        chosen = [l for l in libs if l["state"] in ("blocked", "confirmed")]
+    if not chosen:
+        raise Invalid(f"{participant} has no blocked libraries; choose the libraries to re-run")
+    for l in chosen:
+        if l["state"] != "confirmed":
+            _move_library(conn, l, "confirmed", user, reason=f"QC re-run: {reason}")
+    ids = sorted(l["id"] for l in chosen)
+    n = _row(conn, "SELECT count(*) AS n FROM workflow_run WHERE participant_id=? AND workflow=?",
+             (participant, workflow))["n"]
+    params = {"rerun": n + 1}                  # a re-run of a set QC'd before is a new run, not an attempt of it
+    key = idempotency_key(workflow, wf["version"], ids, params)
+    rid = _insert_run(conn, user, workflow, wf["version"], wf["runner"], participant, ids, key, "manual", params, [],
+                      fresh=True)
+    _audit(conn, "workflow_run", fmt("r", rid), "update", user, after={"qc_rerun": True}, reason=reason)
     return run_dict(conn, _run_row(conn, rid))
 
 

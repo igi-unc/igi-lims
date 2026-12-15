@@ -10,10 +10,30 @@
 </tbody></table>
 {% if g.user.role != 'viewer' %}<p><a class="btn secondary" href="{{ url_for('participants.edit', participant_id=p.participant_id) }}">Edit</a> <a class="btn" href="{{ url_for('collections.new', participant=p.participant_id) }}">Register a collection</a></p>{% endif %}
 </div>
+<div class="card" id="clinical">
+<h2>Clinical details</h2>
+<table class="compact"><tbody>
+<tr><th>Sex</th><td>{% if p.sex %}{{ p.sex }}{% if p.sex_source %} <span class="muted small">({{ p.sex_source }})</span>{% endif %}{% else %}<span class="muted">not recorded</span>{% endif %}</td></tr>
+<tr><th>Tumor type</th><td>{% if p.tumor_type or p.oncotree_code %}{{ p.tumor_type or '' }}{% if p.oncotree_code %} <code>{{ p.oncotree_code }}</code>{% endif %}{% else %}<span class="muted">not recorded</span>{% endif %}</td></tr>
+</tbody></table>
+<p class="muted small">QC compares the recorded sex with the sex each DNA library's reads show; a disagreement holds the library for review. Workflow runs started from now on carry these details.</p>
+{% if g.user.role != 'viewer' %}
+<details{% if not p.sex and not p.tumor_type %} open{% endif %}><summary>{{ 'Change' if p.sex or p.tumor_type else 'Record' }} clinical details</summary>
+<form method="post" action="{{ url_for('participants.set_clinical', participant_id=p.participant_id) }}" class="stack">
+  <label>Sex <select name="sex"><option value=""{% if not p.sex %} selected{% endif %}>not recorded</option>{% for x in sexes %}<option{% if p.sex == x %} selected{% endif %}>{{ x }}</option>{% endfor %}</select></label>
+  <label>Source of the recorded sex <input name="sex_source" value="{{ p.sex_source or '' }}" placeholder="clinical record" size="40"></label>
+  <label>Tumor type <input name="tumor_type" value="{{ p.tumor_type or '' }}" placeholder="lung adenocarcinoma" size="50"></label>
+  <label>OncoTree code <input name="oncotree_code" value="{{ p.oncotree_code or '' }}" placeholder="LUAD" size="12"></label>
+  <button class="btn">Save clinical details</button>
+</form>
+</details>
+{% endif %}
+</div>
 <div class="card" id="hla">
 <h2>HLA alleles</h2>
 {% if hla_alleles %}
-<p class="hla-list">{% for a in hla_alleles %}<code>{{ a }}</code> {% endfor %}</p>
+<p class="hla-list">Class I: {% for a in hla_alleles %}<code>{{ a }}</code> {% endfor %}</p>
+<p class="hla-list">Class II: {% for a in hla_ii %}<code>{{ a }}</code> {% else %}<span class="muted">none recorded</span>{% endfor %}</p>
 <p class="muted small">Source: {{ p.hla_source }}. Workflow runs started from now on carry these in the manifest's Alleles column, so LENS uses them instead of typing HLA from the reads.</p>
 {% else %}
 <p class="muted">None recorded. LENS types HLA from the reads.</p>
@@ -23,12 +43,54 @@
 <form method="post" action="{{ url_for('participants.set_hla', participant_id=p.participant_id) }}" class="stack">
   <label>Class I alleles: two each of HLA-A, HLA-B and HLA-C (repeat one if homozygous)
     <input name="alleles" value="{{ hla_alleles|join(', ') }}" placeholder="HLA-A*02:01, HLA-A*24:02, HLA-B*07:02, HLA-B*44:02, HLA-C*05:01, HLA-C*07:02" size="80"></label>
+  <label>Class II alleles (optional; any of DRB1, DRB3-5, DQA1, DQB1, DPA1, DPB1, up to two each)
+    <input name="alleles_ii" value="{{ hla_ii|join(', ') }}" placeholder="HLA-DRB1*15:01, HLA-DRB1*04:01, HLA-DQB1*06:02, HLA-DQB1*03:02" size="80"></label>
   <label>Source <input name="source" value="{{ p.hla_source or '' }}" placeholder="clinical HLA typing report, date" size="60"></label>
   <p class="muted small">Two-field resolution (finer typing is shortened). Leave the alleles empty and save to clear them.</p>
   <button class="btn">Save HLA alleles</button>
 </form>
 </details>
 {% endif %}
+</div>
+<div class="card" id="libraries">
+<h2>Sequencing libraries</h2>
+{% if libraries %}
+<form id="rerun-qc" class="stack">
+<table class="compact"><thead><tr>{% if g.user.role != 'viewer' %}<th></th>{% endif %}<th>Library</th><th>Type</th><th>Delivery</th><th>State</th><th>QC</th><th>Same person</th></tr></thead><tbody>
+{% for l in libraries %}<tr>{% if g.user.role != 'viewer' %}<td>{% if l.state in rerun_states %}<input type="checkbox" name="lib" value="{{ l.library_id }}"{% if l.state in ('blocked', 'confirmed') %} checked{% endif %} aria-label="Re-run QC on L{{ l.library_id }}">{% endif %}</td>{% endif %}<td><code>L{{ l.library_id }}</code></td><td>{{ l.library_type }}</td><td>{% if l.delivery_id %}<code>{{ l.delivery_id }}</code>{% endif %}</td><td><span class="pl st-{{ l.state }}">{{ l.state|replace('_', ' ') }}</span>{% if l.bypasses %} <span class="muted small">bypassed: {{ l.bypasses|map(attribute='gate')|join(', ')|replace('_', ' ') }}</span>{% endif %}</td><td>{{ l.qc.status or '' }}{% if l.qc.run_id %} <a class="small" href="{{ url_for('analysis.run', run_id=l.qc.run_id) }}">{{ l.qc.run_id }}</a>{% endif %}</td><td>{{ l.identity.status or '' }}</td></tr>{% endfor %}
+</tbody></table>
+{% if g.user.role != 'viewer' %}
+{% if qc_active %}<p class="muted small">A QC run is queued or running for this participant; QC can be re-run once it ends.</p>
+{% else %}
+<p class="muted small">Re-running QC puts the ticked libraries back through QC with the current QC workflow, from scratch. The libraries not ticked keep their results; those that passed are used as earlier profiles, so the same-person check still compares against them.</p>
+<label>Reason <input name="reason" required size="60" placeholder="QC workflow fixed the single-cell read-length check"></label>
+<p><button class="btn">Re-run QC on the ticked libraries</button></p>
+<p id="rerun-error" class="flash error" hidden></p>
+{% endif %}{% endif %}
+</form>
+{% if g.user.role != 'viewer' and not qc_active %}<script>
+(function () {
+  var form = document.getElementById("rerun-qc"), box = document.getElementById("rerun-error");
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var ids = Array.prototype.map.call(form.querySelectorAll("input[name=lib]:checked"), function (c) { return parseInt(c.value, 10); });
+    if (!ids.length) { box.hidden = false; box.textContent = "Tick at least one library."; return; }
+    if (!window.confirm("Re-run QC on " + ids.map(function (i) { return "L" + i; }).join(", ") + "?")) return;
+    var button = form.querySelector("button");
+    button.disabled = true;
+    fetch("{{ url_for('automation.rerun_qc', pid=p.participant_id) }}", {method: "POST", credentials: "same-origin",
+          headers: {"Content-Type": "application/json"}, body: JSON.stringify({library_ids: ids, reason: form.reason.value.trim()})})
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
+      .then(function (res) {
+        if (res.ok && res.body.run_id) { window.location = "{{ url_for('analysis.run', run_id='RUNID') }}".replace("RUNID", res.body.run_id); return; }
+        button.disabled = false;
+        box.hidden = false;
+        box.textContent = (res.body && (res.body.error || (res.body.problems || []).join("; "))) || ("The LIMS answered " + res.status + ".");
+      });
+  });
+})();
+</script>{% endif %}
+{% else %}<p class="muted">No sequencing libraries yet.</p>{% endif %}
 </div>
 <div class="card">
 <h2>Workflow runs</h2>
