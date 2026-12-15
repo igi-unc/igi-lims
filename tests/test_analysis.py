@@ -13,7 +13,7 @@ def test_empty_dashboard_for_every_role(app, client):
     r = client.get("/analysis/")
     assert r.status_code == 200
     page = r.get_data(as_text=True)
-    assert "No runs are queued or running." in page
+    assert "No workflow runs are queued or running." in page
     for href, label in (("/queue/", "Queue"), ("/analysis/", "Analysis"), ("/qc/", "QC")):
         assert f'href="{href}">{label}' in page             # the menu
     assert "Import QC</a>" not in page and "Sequencing QC</a>" not in page.split("<main>")[0]
@@ -163,6 +163,6 @@ def test_stale_and_durations(app, worker, client, tubes):
 
 def test_logs_url():
     from lims.dashboard import logs_url
-    assert logs_url("gs://example-igi-results/P1/qc/r-000001/") == "https://console.cloud.google.com/storage/browser/example-igi-results/P1/qc/r-000001/_run/logs/"
+    assert logs_url("gs://example-igi-results/P1/qc/wrk-000001/") == "https://console.cloud.google.com/storage/browser/example-igi-results/P1/qc/wrk-000001/_run/logs/"
     assert logs_url("gs://example-igi-results/") == "https://console.cloud.google.com/storage/browser/example-igi-results/_run/logs/"
     assert logs_url(None) is None and logs_url("s3://b/x/") is None

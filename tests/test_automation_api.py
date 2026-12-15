@@ -9,7 +9,7 @@ from lims import automation as A
 from lims.db import get_db
 
 TOKEN = {"X-Api-Token": "worker-write"}
-DATA = "gs://example-igi-data/deliveries/d-0001/"
+DATA = "gs://example-igi-data/deliveries/dlv-000001/"
 
 
 @pytest.fixture
@@ -65,9 +65,9 @@ READS = ["SQ00012_S1_L001_R1_001.fastq.gz", "SQ00012_S1_L001_R2_001.fastq.gz", "
 def ready_delivery(w, tubes):
     """A delivery with every file promoted and two proposals, awaiting association."""
     assert w.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN).status_code == 201
-    w.put("/api/deliveries/d-0001/files", json=files(*READS, "report.pdf", state="promoted"), headers=TOKEN)
-    assert w.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
-    r = w.put("/api/deliveries/d-0001/proposals", headers=TOKEN, json={"proposals": [
+    w.put("/api/deliveries/dlv-000001/files", json=files(*READS, "report.pdf", state="promoted"), headers=TOKEN)
+    assert w.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
+    r = w.put("/api/deliveries/dlv-000001/proposals", headers=TOKEN, json={"proposals": [
         {"files": [f"batch-1/{READS[0]}", f"batch-1/{READS[1]}"], "lims_number": tubes["DNA"], "library_type": "ad-wes-tumor",
          "output_id": "SQ00012", "evidence": "output_id"},
         {"files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"], "lims_number": None, "library_type": None, "evidence": "none"}]})
@@ -82,10 +82,10 @@ def confirm(c, tubes, ids, **over):
         {"library_id": ids[1], "files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"], "lims_number": tubes["RNA"],
          "library_type": "ar-rna-tumor"}]}
     body.update(over)
-    return c.post("/deliveries/d-0001/confirm", json=body)
+    return c.post("/deliveries/dlv-000001/confirm", json=body)
 
 
-def post_qc(w, lims_number, library_id, status, identity, run="r-000001"):
+def post_qc(w, lims_number, library_id, status, identity, run="wrk-000001"):
     body = {"workflow_id": "qc", "workflow_run_id": run, "instance": "igi",
             "results": [{"library": f"L{library_id}", "qc_status": status,
                          "checks": [{"check": "identity.same_person", "status": identity}]}]}
@@ -126,35 +126,35 @@ def test_worker_api_takes_the_write_token_only(app, worker, alice):
 
 def test_delivery_files_generations_and_states(app, worker, tubes):
     r = worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN)
-    assert r.status_code == 201 and r.get_json()["delivery_id"] == "d-0001" and r.get_json()["state"] == "receiving"
+    assert r.status_code == 201 and r.get_json()["delivery_id"] == "dlv-000001" and r.get_json()["state"] == "receiving"
     assert worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN).status_code == 200
     assert worker.post("/api/deliveries", json={"vendor": "vnd a", "folder": "a/b"}, headers=TOKEN).status_code == 400
-    d = worker.put("/api/deliveries/d-0001/files", json=files(READS[0]), headers=TOKEN).get_json()
+    d = worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0]), headers=TOKEN).get_json()
     assert d["counts"]["landed"] == 1
     # outside the delivery folder, unknown fields, a promoted file without its URI
     bad = files(READS[0])
     bad["files"][0]["incoming_path"] = "other/x.fastq.gz"
-    assert worker.put("/api/deliveries/d-0001/files", json=bad, headers=TOKEN).status_code == 400
+    assert worker.put("/api/deliveries/dlv-000001/files", json=bad, headers=TOKEN).status_code == 400
     bad = files(READS[0])
     bad["files"][0]["library_id"] = 3
-    assert worker.put("/api/deliveries/d-0001/files", json=bad, headers=TOKEN).status_code == 400
+    assert worker.put("/api/deliveries/dlv-000001/files", json=bad, headers=TOKEN).status_code == 400
     bad = files(READS[0], state="promoted")
     del bad["files"][0]["data_uri"]
-    assert worker.put("/api/deliveries/d-0001/files", json=bad, headers=TOKEN).status_code == 400
+    assert worker.put("/api/deliveries/dlv-000001/files", json=bad, headers=TOKEN).status_code == 400
     # mismatch, then a re-upload (newer generation) starts again; a stale event is ignored
-    worker.put("/api/deliveries/d-0001/files", json=files(READS[0], state="mismatch"), headers=TOKEN)
-    worker.put("/api/deliveries/d-0001/files", json=files(READS[0], gen="2"), headers=TOKEN)
-    d = worker.put("/api/deliveries/d-0001/files", json=files(READS[0], state="mismatch", gen="1"), headers=TOKEN).get_json()
+    worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0], state="mismatch"), headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0], gen="2"), headers=TOKEN)
+    d = worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0], state="mismatch", gen="1"), headers=TOKEN).get_json()
     assert d["files"][0]["state"] == "landed" and d["files"][0]["generation"] == "2"
-    assert worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 409
-    worker.put("/api/deliveries/d-0001/files", json=files(READS[0], state="promoted", gen="2"), headers=TOKEN)
+    assert worker.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 409
+    worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0], state="promoted", gen="2"), headers=TOKEN)
     # promoted is final
-    d = worker.put("/api/deliveries/d-0001/files", json=files(READS[0], gen="3"), headers=TOKEN).get_json()
+    d = worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0], gen="3"), headers=TOKEN).get_json()
     assert d["files"][0]["state"] == "promoted" and d["files"][0]["generation"] == "2"
-    r = worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN)
+    r = worker.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN)
     assert r.status_code == 200 and r.get_json()["completed_at"]
     assert worker.get("/api/deliveries?state=awaiting_association", headers=TOKEN).get_json()["deliveries"][0]["counts"]["promoted"] == 1
-    assert worker.get("/api/deliveries/d-9999", headers=TOKEN).status_code == 404
+    assert worker.get("/api/deliveries/dlv-009999", headers=TOKEN).status_code == 404
     assert worker.get("/api/deliveries/nonsense", headers=TOKEN).status_code == 404
     with app.app_context():
         actions = [r["action"] for r in get_db().execute("SELECT action FROM audit_log WHERE table_name='delivery_file'")]
@@ -164,16 +164,16 @@ def test_delivery_files_generations_and_states(app, worker, tubes):
 def test_the_token_cannot_confirm_a_delivery(app, worker, tubes):
     """Build spec: confirming is a person's action, in a browser session. No token route reaches it."""
     ids = ready_delivery(worker, tubes)
-    assert worker.patch("/api/deliveries/d-0001", json={"state": "associated"}, headers=TOKEN).status_code == 409
+    assert worker.patch("/api/deliveries/dlv-000001", json={"state": "associated"}, headers=TOKEN).status_code == 409
     r = confirm(worker, tubes, ids)                              # the worker's client has no session
     assert r.status_code == 302 and "/login" in r.headers["Location"]
     for headers in (TOKEN, {"X-Api-Token": "reader"}):
-        assert worker.post("/deliveries/d-0001/confirm", json={"libraries": []}, headers=headers).status_code == 302
+        assert worker.post("/deliveries/dlv-000001/confirm", json={"libraries": []}, headers=headers).status_code == 302
     assert worker.patch(f"/api/libraries/{ids[0]}", json={"state": "confirmed"}, headers=TOKEN).status_code == 409
-    for path in (f"/libraries/{ids[0]}/withdraw", f"/libraries/{ids[0]}/bypass", "/deliveries/d-0001/close",
+    for path in (f"/libraries/{ids[0]}/withdraw", f"/libraries/{ids[0]}/bypass", "/deliveries/dlv-000001/close",
                  "/automation/pause", "/runs/launch"):
         assert worker.post(path, json={"reason": "x"}, headers=TOKEN).status_code == 302, path
-    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
     assert d["state"] == "awaiting_association" and all(lib["state"] == "proposed" for lib in d["libraries"])
 
 
@@ -195,7 +195,7 @@ def test_people_confirm_a_delivery(app, worker, client, tubes):
     assert bad.status_code == 400 and "sequences RNA" in bad.get_json()["problems"][0]
     r = confirm(client, tubes, ids)
     assert r.status_code == 200, r.get_json()
-    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
     assert d["state"] == "associated"
     libs = {lib["library_type"]: lib for lib in d["libraries"]}
     wes, rna = libs["ad-wes-tumor"], libs["ar-rna-tumor"]
@@ -215,8 +215,8 @@ def test_people_confirm_a_delivery(app, worker, client, tubes):
         n = get_db().execute("SELECT count(*) FROM data_file WHERE library_id IS NOT NULL AND deleted_at IS NULL").fetchone()[0]
     assert n == 4
     # nothing changes after confirmation
-    assert worker.put("/api/deliveries/d-0001/proposals", json={"proposals": []}, headers=TOKEN).status_code == 409
-    assert worker.put("/api/deliveries/d-0001/files", json=files("late.fastq.gz"), headers=TOKEN).status_code == 409
+    assert worker.put("/api/deliveries/dlv-000001/proposals", json={"proposals": []}, headers=TOKEN).status_code == 409
+    assert worker.put("/api/deliveries/dlv-000001/files", json=files("late.fastq.gz"), headers=TOKEN).status_code == 409
     assert confirm(client, tubes, ids).status_code == 409
     p = worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()
     assert p["pending_proposals"] == 0 and len(p["libraries"]) == 2 and p["eligible_set_changed_at"] is None
@@ -231,7 +231,7 @@ def test_material_disagreement_needs_a_reason_and_is_a_bypass(app, worker, clien
     r = confirm(client, tubes, ids, libraries=libs, ignored=[f"batch-1/{READS[3]}"])
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["tasks"]          # two RNA libraries for P101: a duplicate-type task
-    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
     odd = next(lib for lib in d["libraries"] if lib["submitted_tube"] == tubes["HMD"])
     assert odd["association_disagreement"] and odd["bypasses"][0]["gate"] == "association_check"
     assert odd["bypasses"][0]["user"] == "bob"
@@ -244,7 +244,7 @@ def confirmed(worker, client, tubes):
     ids = ready_delivery(worker, tubes)
     login(client, "bob")
     assert confirm(client, tubes, ids).status_code == 200
-    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
     return {lib["library_type"]: lib["library_id"] for lib in d["libraries"]}
 
 
@@ -257,11 +257,11 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
     assert worker.post("/api/runs", json=body, headers=TOKEN).status_code == 400          # wrong key
     body["idempotency_key"] = A.idempotency_key("qc", "1.0.0-dev", ids, {})
     r = worker.post("/api/runs", json=body, headers=TOKEN)
-    assert r.status_code == 201 and r.get_json()["run_id"] == "r-000001" and r.get_json()["trigger"] == "auto"
+    assert r.status_code == 201 and r.get_json()["run_id"] == "wrk-000001" and r.get_json()["trigger"] == "auto"
     dup = worker.post("/api/runs", json=body, headers=TOKEN)
-    assert dup.status_code == 409 and dup.get_json() == {"error": "duplicate_idempotency_key", "existing_run_id": "r-000001"}
+    assert dup.status_code == 409 and dup.get_json() == {"error": "duplicate_idempotency_key", "existing_run_id": "wrk-000001"}
     for lid in ids:
-        assert worker.patch(f"/api/libraries/{lid}", json={"state": "qc_running", "run_id": "r-000001"}, headers=TOKEN).status_code == 200
+        assert worker.patch(f"/api/libraries/{lid}", json={"state": "qc_running", "run_id": "wrk-000001"}, headers=TOKEN).status_code == 200
     # eligible only when the recorded results allow it
     assert worker.patch(f"/api/libraries/{wes}", json={"state": "eligible"}, headers=TOKEN).status_code == 409
     num = {lib["library_id"]: lib["lims_number"] for lib in
@@ -269,7 +269,7 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
     post_qc(worker, num[wes], wes, "pass", "PASS")          # QC is recorded on the library's LIB record
     post_qc(worker, num[rna], rna, "fail", "PASS")
     r = worker.patch(f"/api/libraries/{wes}", json={"state": "eligible", "reason_code": "qc_pass"}, headers=TOKEN)
-    assert r.status_code == 200 and r.get_json()["qc"] == {"status": "pass", "run_id": "r-000001", "recorded_at": r.get_json()["qc"]["recorded_at"]}
+    assert r.status_code == 200 and r.get_json()["qc"] == {"status": "pass", "run_id": "wrk-000001", "recorded_at": r.get_json()["qc"]["recorded_at"]}
     assert r.get_json()["identity"]["status"] == "PASS"
     assert worker.patch(f"/api/libraries/{rna}", json={"state": "eligible"}, headers=TOKEN).status_code == 409
     assert worker.patch(f"/api/libraries/{rna}", json={"state": "blocked", "reason_code": "qc_fail"}, headers=TOKEN).status_code == 200
@@ -288,8 +288,8 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
     run = worker.post("/api/runs", json=lens, headers=TOKEN).get_json()
     rid = run["run_id"]
     assert run["bypass_ids"] == [bypass_id] and run["input_library_ids"] == ids
-    upd = {"state": "running", "batch_job_id": "igi-r-000002-1", "started": "2026-12-09T16:00:00Z",
-           "workflows_uri": "gs://example-igi-workflows/P101/lens/", "results_uri": "gs://example-igi-results/P101/lens/r-000002/"}
+    upd = {"state": "running", "batch_job_id": "igi-wrk-000002-1", "started": "2026-12-09T16:00:00Z",
+           "workflows_uri": "gs://example-igi-workflows/P101/lens/", "results_uri": "gs://example-igi-results/P101/lens/wrk-000002/"}
     assert worker.patch(f"/api/runs/{rid}", json=upd, headers=TOKEN).status_code == 200
     assert worker.patch(f"/api/runs/{rid}", json={"results_uri": "gs://example-igi-results/x/"}, headers=TOKEN).status_code == 409
     assert worker.patch(f"/api/runs/{rid}", json={"state": "cancelled"}, headers=TOKEN).status_code == 409   # nobody asked
@@ -301,7 +301,7 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
     assert r.status_code == 200 and r.get_json()["attempt"] == 2 and r.get_json()["trigger"] == "retry"
     retry = r.get_json()["run_id"]
     assert client.post(f"/runs/{rid}/retry", json={}).status_code == 409
-    assert [x["run_id"] for x in worker.get("/api/runs?state=queued", headers=TOKEN).get_json()["runs"]] == [retry, "r-000001"]
+    assert [x["run_id"] for x in worker.get("/api/runs?state=queued", headers=TOKEN).get_json()["runs"]] == [retry, "wrk-000001"]
     # a person cancels the queued retry; only then may the worker record it
     assert client.post(f"/runs/{retry}/cancel", json={"reason": "wrong reference"}).get_json()["cancel_requested"] is True
     assert worker.patch(f"/api/runs/{retry}", json={"state": "cancelled"}, headers=TOKEN).status_code == 200
@@ -310,7 +310,7 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
     assert client.post(f"/libraries/{wes}/withdraw", json={}).status_code == 400
     r = client.post(f"/libraries/{wes}/withdraw", json={"reason": "sample swap at the vendor"})
     assert r.status_code == 200 and r.get_json()["state"] == "withdrawn"
-    assert r.get_json()["flagged_runs"] == ["r-000001", rid, retry]
+    assert r.get_json()["flagged_runs"] == ["wrk-000001", rid, retry]
     tasks = worker.get("/api/tasks?state=open", headers=TOKEN).get_json()["tasks"]
     assert [t["kind"] for t in tasks] == ["library_withdrawn"] and "alice" in tasks[0]["assignees"]
     with app.app_context():
@@ -353,13 +353,13 @@ def test_manual_launch_needs_a_reason_only_to_run_again(app, worker, client, tub
 
 def test_close_unverified_delivery(app, worker, client, tubes):
     worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN)
-    worker.put("/api/deliveries/d-0001/files", json=files(READS[0]), headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0]), headers=TOKEN)
     login(client, "bob")
-    assert client.post("/deliveries/d-0001/close", json={}).status_code == 400
-    r = client.post("/deliveries/d-0001/close", json={"reason": "vendor lost the manifest; checksums recorded"})
+    assert client.post("/deliveries/dlv-000001/close", json={}).status_code == 400
+    r = client.post("/deliveries/dlv-000001/close", json={"reason": "vendor lost the manifest; checksums recorded"})
     assert r.status_code == 200 and r.get_json()["unverified"] is True and r.get_json()["closed_by"] == "bob"
-    assert client.post("/deliveries/d-0001/close", json={"reason": "again"}).status_code == 409
-    assert worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()["unverified"] is True
+    assert client.post("/deliveries/dlv-000001/close", json={"reason": "again"}).status_code == 409
+    assert worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()["unverified"] is True
 
 
 def test_pause_is_for_admins(app, worker, client, alice):
@@ -374,16 +374,16 @@ def test_pause_is_for_admins(app, worker, client, alice):
 
 
 def test_tasks(app, worker):
-    body = {"kind": "delivery_incomplete", "subject": {"type": "delivery", "id": "d-0042"},
-            "dedupe_key": "delivery_incomplete:d-0042", "assignee_roles": ["admins"]}
+    body = {"kind": "delivery_incomplete", "subject": {"type": "delivery", "id": "dlv-000042"},
+            "dedupe_key": "delivery_incomplete:dlv-000042", "assignee_roles": ["admins"]}
     r = worker.post("/api/tasks", json=body, headers=TOKEN)
-    assert r.status_code == 201 and r.get_json()["task_id"] == "t-000001" and r.get_json()["assignees"] == ["alice"]
+    assert r.status_code == 201 and r.get_json()["task_id"] == "tsk-000001" and r.get_json()["assignees"] == ["alice"]
     assert worker.post("/api/tasks", json=body, headers=TOKEN).status_code == 200
     assert worker.post("/api/tasks", json={**body, "kind": "nope"}, headers=TOKEN).status_code == 400
-    r = worker.patch("/api/tasks/t-000001", json={"reminders_sent": 1, "last_reminded_at": "2026-12-09T15:00:00Z"}, headers=TOKEN)
+    r = worker.patch("/api/tasks/tsk-000001", json={"reminders_sent": 1, "last_reminded_at": "2026-12-09T15:00:00Z"}, headers=TOKEN)
     assert r.get_json()["reminders_sent"] == 1 and r.get_json()["last_reminded_at"] == "2026-12-09T15:00:00Z"
-    assert worker.patch("/api/tasks/t-000001", json={"state": "closed"}, headers=TOKEN).get_json()["state"] == "closed"
-    assert worker.patch("/api/tasks/t-000001", json={"reminders_sent": 2}, headers=TOKEN).status_code == 409
+    assert worker.patch("/api/tasks/tsk-000001", json={"state": "closed"}, headers=TOKEN).get_json()["state"] == "closed"
+    assert worker.patch("/api/tasks/tsk-000001", json={"reminders_sent": 2}, headers=TOKEN).status_code == 409
     assert worker.get("/api/tasks?state=open", headers=TOKEN).get_json()["tasks"] == []
     assert worker.post("/api/tasks", json=body, headers=TOKEN).status_code == 201      # the key is free again
 
@@ -396,19 +396,19 @@ def test_notifications_mentions_and_threads(app, worker, monkeypatch):
         db.execute("UPDATE account SET slack_user_id='U0EXAMPLE2' WHERE username='bob'")
         db.execute("INSERT INTO notification_subscription(username, topic) VALUES ('bob','deliveries')")
         db.commit()
-    claim = {"template": "delivery_ready", "dedupe_key": "delivery_ready:d-0042",
-             "fields": {"delivery_id": "d-0042", "vendor": "VND-A", "libraries": 14}}
+    claim = {"template": "delivery_ready", "dedupe_key": "delivery_ready:dlv-000042",
+             "fields": {"delivery_id": "dlv-000042", "vendor": "VND-A", "libraries": 14}}
     r = worker.post("/api/notifications", json=claim, headers=TOKEN)
     assert r.status_code == 201
     n = r.get_json()
-    assert n["mentions"] == ["U0EXAMPLE2"] and n["thread_key"] == "delivery:d-0042" and n["thread_ts"] is None
-    assert n["link"] == "https://lims.example.org/deliveries/d-0042" and n["state"] == "claimed"
+    assert n["mentions"] == ["U0EXAMPLE2"] and n["thread_key"] == "delivery:dlv-000042" and n["thread_ts"] is None
+    assert n["link"] == "https://lims.example.org/deliveries/dlv-000042" and n["state"] == "claimed"
     assert worker.post("/api/notifications", json=claim, headers=TOKEN).status_code == 200
     assert worker.patch(f"/api/notifications/{n['notification_id']}", json={"state": "sent"}, headers=TOKEN).status_code == 400
     assert worker.patch(f"/api/notifications/{n['notification_id']}", json={"state": "sent", "slack_ts": "1733670000.000100"},
                         headers=TOKEN).get_json()["state"] == "sent"
-    second = {"template": "delivery_attention", "dedupe_key": "delivery_attention:d-0042:1",
-              "fields": {"delivery_id": "d-0042", "vendor": "VND-A", "files": 2, "problem": "files_missing"}}
+    second = {"template": "delivery_attention", "dedupe_key": "delivery_attention:dlv-000042:1",
+              "fields": {"delivery_id": "dlv-000042", "vendor": "VND-A", "files": 2, "problem": "files_missing"}}
     assert worker.post("/api/notifications", json=second, headers=TOKEN).get_json()["thread_ts"] == "1733670000.000100"
     # typed fields only: no free text, no unknown fields, no sample-ID-shaped values
     for fields in ({**claim["fields"], "note": "hello"}, {**claim["fields"], "vendor": sid("PF", "TUM", "DNA")},
@@ -467,8 +467,8 @@ def test_sequencing_submission_then_delivery(app, worker, client, tubes):
     # the delivery: files named by output ID for two libraries, by the tube's LIMS number for the third
     worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN)
     names = ["SQ00001_R1.fastq.gz", "SQ00001_R2.fastq.gz", "SQ00002.bam.fastq.gz", f"{tubes['N-DNA']}_R1.fastq.gz"]
-    worker.put("/api/deliveries/d-0001/files", json=files(*names, state="promoted"), headers=TOKEN)
-    worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/files", json=files(*names, state="promoted"), headers=TOKEN)
+    worker.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN)
     props = [{"library_id": wes["library_id"], "files": [f"batch-1/{names[0]}", f"batch-1/{names[1]}"],
               "lims_number": None, "library_type": None, "output_id": "SQ00001", "evidence": "output_id"},
              {"library_id": wgs["library_id"], "files": [f"batch-1/{names[2]}"], "lims_number": tubes["LIB"],
@@ -477,20 +477,20 @@ def test_sequencing_submission_then_delivery(app, worker, client, tubes):
               "library_type": "nd-wes-normal", "evidence": "lims_number"}]
     wrong = [dict(props[0], library_type="ad-wgs-tumor")]
     assert "was submitted as ad-wes-tumor" in " ".join(
-        worker.put("/api/deliveries/d-0001/proposals", json={"proposals": wrong}, headers=TOKEN).get_json()["problems"])
-    r = worker.put("/api/deliveries/d-0001/proposals", json={"proposals": props}, headers=TOKEN)
+        worker.put("/api/deliveries/dlv-000001/proposals", json={"proposals": wrong}, headers=TOKEN).get_json()["problems"])
+    r = worker.put("/api/deliveries/dlv-000001/proposals", json={"proposals": props}, headers=TOKEN)
     assert r.status_code == 200 and {lib["state"] for lib in r.get_json()["libraries"]} == {"proposed"}
     assert worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["pending_proposals"] == 3
     # replacing proposals returns a submitted library to waiting, it is not deleted
-    worker.put("/api/deliveries/d-0001/proposals", json={"proposals": props[:2]}, headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/proposals", json={"proposals": props[:2]}, headers=TOKEN)
     states = {lib["library_id"]: lib["state"] for lib in worker.get("/api/participants/P101/libraries", headers=TOKEN).get_json()["libraries"]}
     assert states[nwes["library_id"]] == "submitted"
-    worker.put("/api/deliveries/d-0001/proposals", json={"proposals": props}, headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/proposals", json={"proposals": props}, headers=TOKEN)
     # a person confirms: submitted libraries keep their LIB, type and output ID
-    r = client.post("/deliveries/d-0001/confirm", json={"libraries": [
+    r = client.post("/deliveries/dlv-000001/confirm", json={"libraries": [
         {"library_id": x["library_id"], "files": x["files"]} for x in props]})
     assert r.status_code == 200, r.get_json()
-    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
     got = {lib["library_id"]: lib for lib in d["libraries"]}
     assert got[wes["library_id"]]["state"] == "confirmed" and got[wes["library_id"]]["output_id"] == "SQ00001"
     assert got[odd["library_id"]]["state"] == "submitted" if odd["library_id"] in got else True
@@ -520,7 +520,7 @@ def test_a_confirmation_from_an_outdated_page_is_refused(app, worker, client, tu
     token = client.get("/queue/data.json").get_json()["deliveries"][0]["proposals"]
     assert f'data-proposals="{token}"' in client.get("/queue/").get_data(as_text=True)
     # the worker proposes again (a sample sheet arrived) while the page is open
-    r = worker.put("/api/deliveries/d-0001/proposals", headers=TOKEN, json={"proposals": [
+    r = worker.put("/api/deliveries/dlv-000001/proposals", headers=TOKEN, json={"proposals": [
         {"files": [f"batch-1/{READS[0]}", f"batch-1/{READS[1]}"], "lims_number": tubes["DNA"], "library_type": "ad-wes-tumor",
          "output_id": "SQ00012", "evidence": "output_id"},
         {"files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"], "lims_number": tubes["RNA"], "library_type": "ar-rna-tumor",

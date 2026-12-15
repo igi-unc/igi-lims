@@ -18,10 +18,10 @@
 
 {# The action that fixes this kind of task, where the LIMS has one. #}
 {% macro kind_action(t) -%}
-{%- if t.run and t.run.retryable %}<button type="button" class="small qr" data-run="{{ t.subject.id }}" data-task="{{ t.task_id }}">Retry (same run)</button> {% endif %}
-{%- if t.action and t.action.type == 'cancel_run' %}<details><summary class="small">Cancel the run…</summary>
+{%- if t.run and t.run.retryable %}<button type="button" class="small qr" data-run="{{ t.subject.id }}" data-task="{{ t.task_id }}">Retry (same workflow run)</button> {% endif %}
+{%- if t.action and t.action.type == 'cancel_run' %}<details><summary class="small">Cancel the workflow run…</summary>
   <form class="qa qinline" data-url="{{ url_for('automation.cancel_run', rid=t.action.run_id) }}" data-done="Cancel requested for run {{ t.action.run_id }}; the worker stops it within a few minutes.">
-    <input name="reason" placeholder="why cancel it" size="24" required> <button type="submit" class="small secondary">Cancel run</button></form></details>{% endif %}
+    <input name="reason" placeholder="why cancel it" size="24" required> <button type="submit" class="small secondary">Cancel workflow run</button></form></details>{% endif %}
 {%- if t.action and t.action.type == 'close_delivery' %}<details><summary class="small">Close the delivery unverified…</summary>
   <form class="qv" data-delivery="{{ t.action.delivery_id }}"><input name="reason" placeholder="e.g. vendor confirmed the run has no more files" size="34" required> <button type="submit" class="small secondary">Close</button></form></details>{% endif %}
 {%- if t.action and t.action.type == 'withdraw' %}<details><summary class="small">Withdraw one of the {{ t.action.libraries|length }} {{ t.action.library_type }} libraries…</summary>

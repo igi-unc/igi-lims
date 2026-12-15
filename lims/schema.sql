@@ -331,7 +331,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_reagent_key ON reagent_barcode(product_key
 -- ---------------------------------------------------------------- automation (igi-automaton, build spec "Data model and states")
 -- Written by the worker through the token API (lims/views/automation_api.py) and by people through the session-only
 -- actions (lims/views/automation.py). Every state change is also an audit_log row. Opaque ids are formatted from the
--- integer keys: d-0042 delivery, r-000184 run, t-000017 task, b-000007 bypass, n-000031 notification.
+-- integer keys: dlv-000042 delivery, wrk-000184 workflow run, tsk-000017 task, byp-000007 bypass, png-000031 ping,
+-- lib-000014 library (its sequencing data is named by its output ID, SQ00014).
 
 CREATE TABLE IF NOT EXISTS vendor (
     code             TEXT PRIMARY KEY,               -- e.g. VND-A; the worker maps incoming folders to codes

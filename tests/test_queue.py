@@ -12,7 +12,7 @@ def test_queue_shows_a_delivery_to_confirm(app, worker, client, tubes):
     ids = ready_delivery(worker, tubes)
     login(client, "bob")
     page = client.get("/queue/").get_data(as_text=True)
-    assert 'data-delivery="d-0001"' in page and "Confirm delivery d-0001" in page
+    assert 'data-delivery="dlv-000001"' in page and "Confirm delivery dlv-000001" in page
     for name in READS:
         assert name in page
     assert "1 other file" in page                                    # report.pdf needs nothing
@@ -75,7 +75,7 @@ def test_a_delivery_for_two_participants(app, worker, client, tubes, alice):
     body = {"libraries": [
         {"library_id": ids[0], "files": [f"batch-1/{READS[0]}", f"batch-1/{READS[1]}"]},
         {"library_id": int(p102[0]["value"][4:]), "files": [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"]}]}
-    r = client.post("/deliveries/d-0001/confirm", json=body)
+    r = client.post("/deliveries/dlv-000001/confirm", json=body)
     assert r.status_code == 200, r.get_json()
 
 
@@ -90,7 +90,7 @@ def test_viewers_see_the_queue_without_actions(app, worker, client, tubes):
     ready_delivery(worker, tubes)
     login(client, "vic")
     page = client.get("/queue/").get_data(as_text=True)
-    assert 'data-delivery="d-0001"' in page and "can see the queue but not act on it" in page
+    assert 'data-delivery="dlv-000001"' in page and "can see the queue but not act on it" in page
     assert "qd-confirm" not in page and "queue.js" not in page and " disabled" in page
 
 
@@ -133,23 +133,23 @@ def test_a_failed_run_can_be_retried_from_the_queue(app, worker, client, tubes):
                                         "dedupe_key": f"run_failed:{rid}", "assignee_roles": ["subscribers_runs", "admins"]},
                     headers=TOKEN).get_json()
     page = client.get("/queue/").get_data(as_text=True)
-    assert f'data-run="{rid}" data-task="{t["task_id"]}">Retry (same run)' in page
+    assert f'data-run="{rid}" data-task="{t["task_id"]}">Retry (same workflow run)' in page
     assert "runner_error" in page and "raft setup failed" in page and "qc for P101, attempt 1, failed" in page
     # what the button does: retry, then close the task; the retried run is no longer offered
     r2 = client.post(f"/runs/{rid}/retry", json={})
     assert r2.status_code == 200 and r2.get_json()["attempt"] == 2
     page = client.get("/queue/").get_data(as_text=True)
-    assert "Retry (same run)" not in page
+    assert "Retry (same workflow run)" not in page
 
 
 def test_a_delivery_being_checked_shows_its_progress(app, worker, client):
     assert worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN).status_code == 201
-    worker.put("/api/deliveries/d-0001/files", json=files(*READS[:3], state="landed"), headers=TOKEN)
-    worker.put("/api/deliveries/d-0001/files", json=files(READS[3], state="verified"), headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/files", json=files(*READS[:3], state="landed"), headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/files", json=files(READS[3], state="verified"), headers=TOKEN)
     login(client, "bob")
     q = client.get("/queue/data.json").get_json()
     [x] = q["arriving"]
-    assert (x["delivery_id"], x["listed"], x["checked"], x["checking"]) == ("d-0001", 4, 1, 3)
+    assert (x["delivery_id"], x["listed"], x["checked"], x["checking"]) == ("dlv-000001", 4, 1, 3)
     assert q["count"] == 0                                           # nothing for a person to do
     page = client.get("/queue/").get_data(as_text=True)
     assert "Arriving" in page and "1 of 4" in page and "Nothing is waiting." not in page

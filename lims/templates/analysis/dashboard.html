@@ -16,7 +16,7 @@
   <h1>Analysis</h1>
   <span class="muted small">Updated <time datetime="{{ d.generated }}">{{ d.generated[11:16] }} UTC</time> · refreshes every minute</span>
 </div>
-{% if d.automation.paused %}<div class="flash warn">Automation is paused: nothing new is launched until an admin resumes it. Runs already going carry on.</div>{% endif %}
+{% if d.automation.paused %}<div class="flash warn">Automation is paused: nothing new is launched until an admin resumes it. Workflow runs already going carry on.</div>{% endif %}
 
 <div class="tiles">
   <div class="tile"><div class="n">{{ d.totals.running }}</div><div class="muted small">running</div></div>
@@ -59,10 +59,10 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 </div>
 
 <div class="card">
-<h2>Runs in progress</h2>
+<h2>Workflow runs in progress</h2>
 {% if d.active %}
 <table class="compact pd-runs">
-<thead><tr><th>Run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>State</th><th>Progress</th><th>Time</th></tr></thead>
+<thead><tr><th>Workflow run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>State</th><th>Progress</th><th>Time</th></tr></thead>
 <tbody>
 {% for r in d.active %}
 <tr>
@@ -84,7 +84,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 </tr>
 {% endfor %}
 </tbody></table>
-{% else %}<p class="muted">No runs are queued or running.</p>{% endif %}
+{% else %}<p class="muted">No workflow runs are queued or running.</p>{% endif %}
 </div>
 
 <div class="card">
@@ -104,7 +104,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 </tr>
 {% endfor %}
 </tbody></table>
-<p class="muted small">Each workflow column shows that participant's latest run.</p>
+<p class="muted small">Each workflow column shows that participant's latest workflow run.</p>
 {% else %}<p class="muted">No libraries yet. They appear here once a sequencing submission is recorded or data arrives.</p>{% endif %}
 </div>
 
@@ -112,7 +112,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 <h2>Finished in the last {{ d.recent_days }} days</h2>
 {% if d.recent %}
 <table class="compact">
-<thead><tr><th>Run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>Result</th><th>Took</th><th>Ended</th></tr></thead>
+<thead><tr><th>Workflow run</th><th>Workflow</th><th>Participant</th><th>Libraries</th><th>Result</th><th>Took</th><th>Ended</th></tr></thead>
 <tbody>
 {% for r in d.recent %}
 <tr>
@@ -126,7 +126,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 </tr>
 {% endfor %}
 </tbody></table>
-{% else %}<p class="muted">No runs finished recently.</p>{% endif %}
+{% else %}<p class="muted">No workflow runs finished recently.</p>{% endif %}
 </div>
 <script>
 // Stages: a click lists the stage's libraries below (kept in the URL hash, so the minute reload keeps it open);

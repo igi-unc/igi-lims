@@ -93,7 +93,7 @@ def _inputs(conn, run_ids):
 
 def _lib_chip(lid, output_id, library_type, state, serial, types):
     lt = types.get(library_type) if library_type else None
-    return {"library_id": lid, "label": output_id or f"L{lid}", "library_type": library_type,
+    return {"library_id": lid, "label": output_id or A.fmt("lib", lid), "library_type": library_type,
             "tag": lt["tag"] if lt else None, "state": state,
             "lims_number": format_serial(serial) if serial is not None else None}
 
