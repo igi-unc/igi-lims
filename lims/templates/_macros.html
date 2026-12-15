@@ -1,2 +1,6 @@
 {# Status and location in one cell: an Available tube is described by where it is; anything else by its status. #}
 {% macro status_loc(s) %}{% set loc = [s.freezer, s.rack, s.box, s.position]|reject('none')|reject('equalto','NA')|join(' / ') %}{% if s.status == 'Available' %}{% if loc %}{{ loc }}{% else %}<span class="status Available">Available</span> <span class="muted">no location</span>{% endif %}{% else %}<span class="status {{ s.status }}">{{ s.status }}</span>{% if loc and s.status != 'Depleted' %} <span class="muted">{{ loc }}</span>{% endif %}{% endif %}{% endmacro %}
+
+{# Why a run happens again: pick from the run_reason list, or choose "Another reason" and type it (it joins the list).
+   The page reads it with igiReason(form) (static/reason.js). #}
+{% macro reason_picker(reasons, label="Reason") %}<span class="reason-pick"><select name="reason_code" required aria-label="{{ label }}"><option value="">{{ label }}…</option>{% for r in reasons %}<option value="{{ r.code }}">{{ r.meaning }}</option>{% endfor %}<option value="__new__">Another reason…</option></select> <input name="reason_new" size="36" maxlength="200" placeholder="the new reason" aria-label="New reason" hidden></span>{% endmacro %}

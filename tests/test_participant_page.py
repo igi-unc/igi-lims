@@ -36,6 +36,7 @@ def test_rerun_qc_on_the_blocked_libraries(app, worker, client, tubes):
 
     url = "/participants/P101/qc/rerun"
     assert client.post(url, json={}).status_code == 400                                  # a reason is required
+    assert client.post(url, json={"reason_code": "R999"}).status_code == 400
     r = client.post(url, json={"reason": "x", "library_ids": [99999]})
     assert r.status_code == 400 and "L99999 is not a library of P101" in r.get_json()["problems"]
     assert client.post(url, json={"reason": "x", "library_ids": "nonsense"}).status_code == 400
@@ -150,8 +151,26 @@ def test_start_a_workflow_on_the_libraries_it_requires(app, worker, client, tube
     r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "reason": "x",
                                           "library_ids": [wes, rna]})
     assert r.status_code == 400 and "does not take" in r.get_json()["problems"][0]
-    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "reason": "first look",
-                                          "library_ids": [rna]})
+    assert "Why it runs again" not in page                                                       # a first run
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "library_ids": [rna]})
     assert r.status_code == 200 and r.get_json()["input_library_ids"] == [rna] and r.get_json()["trigger"] == "manual"
+    page = client.get("/participants/P101").get_data(as_text=True)
+    assert "Run rna_quant again" in page and "Why it runs again" in page and "Workflow or QC thresholds updated" in page
+    assert '<select name="reason_code" required aria-label="Why QC runs again">' in page
     with app.app_context():
         assert [w["workflow"] for w in A.launchable(get_db(), "P101")] == ["lens", "rna_quant", "immunonx"]
+
+
+def test_participants_have_their_own_tab(app, worker, client, tubes):
+    L = confirmed(worker, client, tubes)
+    _qc_done(app, worker, L)
+    client.post("/participants/P101/clinical", data={"sex": "female", "sex_source": "clinical record",
+                                                     "tumor_type": "melanoma", "oncotree_code": "SKCM"})
+    page = client.get("/participants/").get_data(as_text=True)
+    assert "<h1>Participants</h1>" in page and 'href="/participants/P101"' in page
+    assert "<td>female</td>" in page and "<code>SKCM</code>" in page and '<span class="pl st-blocked">1</span>' in page
+    nav = client.get("/browse").get_data(as_text=True)
+    assert '<a href="/participants/">Participants</a>' in nav and "<h1>Samples</h1>" in nav
+    assert "All participants (table)" not in nav
+    assert "participant page" in client.get("/browse?participant=P101").get_data(as_text=True)
+

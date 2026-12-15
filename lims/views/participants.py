@@ -24,7 +24,11 @@ def list_participants():
         params.append(cohort)
     rows = conn.execute(
         "SELECT p.*, (SELECT COUNT(*) FROM sample s WHERE s.participant_id=p.participant_id AND s.deleted_at IS NULL) n_samples, "
-        "(SELECT COUNT(*) FROM collection c WHERE c.participant_id=p.participant_id AND c.deleted_at IS NULL) n_collections "
+        "(SELECT COUNT(*) FROM collection c WHERE c.participant_id=p.participant_id AND c.deleted_at IS NULL) n_collections, "
+        "(SELECT COUNT(*) FROM library l JOIN sample s ON s.sample_id=l.sample_id WHERE s.participant_id=p.participant_id "
+        "AND l.state NOT IN ('submitted','proposed','withdrawn')) n_libraries, "
+        "(SELECT COUNT(*) FROM library l JOIN sample s ON s.sample_id=l.sample_id WHERE s.participant_id=p.participant_id "
+        "AND l.state='blocked') n_blocked "
         "FROM participant p WHERE " + " AND ".join(where) + " ORDER BY p.participant_id", params).fetchall()
     return render_template("participants/list.html", rows=rows, q=q, cohort=cohort, cohorts=codes("cohort"),
                            meanings=code_meaning_map())
@@ -101,7 +105,7 @@ def detail(participant_id):
                            labels={c["collection_id"]: svc.collection_label(c) for c in collections},
                            hla_alleles=hla.as_list(p["hla_alleles"]), hla_ii=hla.as_list(p["hla_class_ii_alleles"]),
                            runs=runs, libraries=libraries, qc_active=qc_active, rerun_states=A.RERUN_QC_STATES,
-                           launchable=A.launchable(conn, participant_id),
+                           launchable=A.launchable(conn, participant_id), run_reasons=A.run_reasons(conn),
                            sexes=SEXES)
 
 

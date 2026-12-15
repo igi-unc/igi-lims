@@ -63,7 +63,7 @@ def scan():
 @bp.route("/browse")
 @login_required
 def browse():
-    """Samples & Participants: pick a participant, see the tree of everything derived from them."""
+    """Samples: pick a participant, see the tree of everything derived from them."""
     conn = get_db()
     q = (request.args.get("q") or "").strip()
     cohort = request.args.get("cohort") or ""

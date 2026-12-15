@@ -1716,10 +1716,47 @@ def set_max_concurrent_runs(conn, user, value):
     return automation_state(conn)
 
 
-def launch_run(conn, user, participant, workflow, reason, library_ids=None):
-    """Launch-conditions bypass: a person starts a workflow on the participant's usable libraries (one per type).
-    The run is queued; the worker launches it on its next tick."""
-    reason = _need_reason(reason)
+def run_reasons(conn):
+    return [dict(r) for r in conn.execute("SELECT code, meaning FROM code_list WHERE category='run_reason' AND active=1 "
+                                          "ORDER BY sort_order, code")]
+
+
+def run_reason(conn, user, reason=None, reason_code=None):
+    """The reason for a re-run: one from the run_reason list (reason_code), or new text, which joins the list so the
+    next person can pick it. Returns the reason text, or None when neither is given."""
+    if reason_code:
+        row = _row(conn, "SELECT meaning FROM code_list WHERE category='run_reason' AND code=? AND active=1", (reason_code,))
+        if row is None:
+            raise Invalid("not a reason on the list")
+        return row["meaning"]
+    text = " ".join((reason or "").split())
+    if not text:
+        return None
+    if len(text) > 200:
+        raise Invalid("a new reason is at most 200 characters")
+    same = _row(conn, "SELECT meaning FROM code_list WHERE category='run_reason' AND lower(meaning)=lower(?)", (text,))
+    if same:
+        conn.execute("UPDATE code_list SET active=1 WHERE category='run_reason' AND lower(meaning)=lower(?)", (text,))
+        return same["meaning"]
+    n = _row(conn, "SELECT count(*) AS n FROM code_list WHERE category='run_reason'", ())["n"] + 1
+    while _row(conn, "SELECT 1 FROM code_list WHERE category='run_reason' AND code=?", (f"R{n:03d}",)):
+        n += 1
+    conn.execute("INSERT INTO code_list(category, code, meaning, active, sort_order) VALUES ('run_reason',?,?,1,?)",
+                 (f"R{n:03d}", text, 100 + n))
+    _audit(conn, "code_list", f"run_reason:R{n:03d}", "insert", user, after={"meaning": text})
+    return text
+
+
+def _unmet(wf, libs):
+    return [" or ".join(g["any_of"]) for g in (wf.get("requires") or [])
+            if not any(l["library_type"] in g["any_of"] for l in libs)]
+
+
+def launch_run(conn, user, participant, workflow, reason=None, library_ids=None, reason_code=None):
+    """A person starts a workflow on the participant's usable libraries (one per type). The run is queued; the worker
+    launches it on its next tick. A first run whose requirements are met needs no reason. A re-run (the workflow
+    ran for this participant before) needs one, as does a start without the required libraries (a launch-conditions
+    bypass)."""
     wfs = workflow_config()["workflows"]
     if workflow not in wfs:
         raise Invalid("no such workflow")
@@ -1746,17 +1783,27 @@ def launch_run(conn, user, participant, workflow, reason, library_ids=None):
                                                                    for t, ids in sorted(dups.items())))
     ids = [l["id"] for l in libs]
     wf = wfs[workflow]
-    key = idempotency_key(workflow, wf["version"], ids, {})
-    old = _row(conn, "SELECT id FROM workflow_run WHERE idempotency_key=? ORDER BY attempt DESC LIMIT 1", (key,))
-    if old:
-        raise Conflict(f"run {fmt('r', old['id'])} already used these libraries; retry it instead",
-                       existing_run_id=fmt("r", old["id"]))
-    bid = _bypass(conn, user, "launch_conditions", "participant", participant, reason, workflow=workflow)
-    input_bypasses = [fmt("b", b["id"]) for lid in ids for b in _library_bypasses(conn, lid)]
     prev = _row(conn, "SELECT id FROM workflow_run WHERE participant_id=? AND workflow=? ORDER BY id DESC LIMIT 1",
                 (participant, workflow))
-    rid = _insert_run(conn, user, workflow, wf["version"], wf["runner"], participant, ids, key, "manual", {},
-                      sorted(set(input_bypasses)) + [bid], supersedes=prev["id"] if prev else None)
+    unmet = _unmet(wf, libs)
+    why = run_reason(conn, user, reason, reason_code)
+    if (prev or unmet) and not why:
+        raise Invalid("say why " + ("it runs again" if prev else "it runs without " + "; ".join(unmet))
+                      + ": pick a reason or type a new one")
+    params = {}
+    key = idempotency_key(workflow, wf["version"], ids, params)
+    if _row(conn, "SELECT 1 FROM workflow_run WHERE idempotency_key=?", (key,)):
+        n = _row(conn, "SELECT count(*) AS n FROM workflow_run WHERE participant_id=? AND workflow=?",
+                 (participant, workflow))["n"]
+        params = {"rerun": n + 1}               # these libraries ran before: a new run, not an attempt of that one
+        key = idempotency_key(workflow, wf["version"], ids, params)
+    bypass_ids = sorted({fmt("b", b["id"]) for lid in ids for b in _library_bypasses(conn, lid)})
+    if unmet:
+        bypass_ids.append(_bypass(conn, user, "launch_conditions", "participant", participant, why, workflow=workflow))
+    rid = _insert_run(conn, user, workflow, wf["version"], wf["runner"], participant, ids, key, "manual", params,
+                      bypass_ids, supersedes=prev["id"] if prev else None)
+    if why:
+        _audit(conn, "workflow_run", fmt("r", rid), "update", user, after={"rerun": bool(prev)}, reason=why)
     return run_dict(conn, _run_row(conn, rid))
 
 
@@ -1787,8 +1834,9 @@ def launchable(conn, participant):
     for name, wf in workflow_config()["workflows"].items():
         if wf.get("trigger") == "on_confirmation":
             continue
-        item = {"workflow": name, "version": wf["version"], "runner": wf["runner"], "auto": bool(wf.get("auto", True)),
-                "ready": True, "why": None, "libraries": []}
+        item = {"workflow": name, "version": wf["version"], "runner": wf["runner"], "ready": True, "why": None, "libraries": [], "unmet": [],
+                "rerun": _row(conn, "SELECT 1 FROM workflow_run WHERE participant_id=? AND workflow=?",
+                              (participant, name)) is not None}
         try:
             chosen = _required_only(wf, libs)
             types = {}
@@ -1801,6 +1849,7 @@ def launchable(conn, participant):
             if not chosen:
                 raise Invalid(["no eligible libraries"])
             item["libraries"] = [{"library_id": l["id"], "library_type": l["library_type"]} for l in chosen]
+            item["unmet"] = _unmet(wf, chosen)
         except Invalid as e:
             item.update(ready=False, why="; ".join(e.problems))
         out.append(item)
@@ -1814,12 +1863,14 @@ def qc_workflows():
     return [n for n, w in workflow_config()["workflows"].items() if w.get("trigger") == "on_confirmation"]
 
 
-def rerun_qc(conn, user, participant, reason, library_ids=None):
+def rerun_qc(conn, user, participant, reason=None, library_ids=None, reason_code=None):
     """A person re-runs QC on some of a participant's libraries: by default the blocked ones (with any confirmed
     ones waiting for QC). The chosen libraries go back to confirmed and one fresh QC run over them is queued; the
     worker gives it the participant's other libraries that passed QC as earlier identity profiles, so the same-person
-    check still compares against them. Libraries not chosen keep their verdicts."""
-    reason = _need_reason(reason)
+    check still compares against them. Libraries not chosen keep their verdicts. A reason is required (run_reason)."""
+    reason = run_reason(conn, user, reason, reason_code)
+    if not reason:
+        raise Invalid("say why QC runs again: pick a reason or type a new one")
     wfs = workflow_config()["workflows"]
     qc = qc_workflows()
     if not qc:

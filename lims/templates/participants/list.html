@@ -1,13 +1,13 @@
 {% extends "base.html" %}{% block title %}Participants · IGI LIMS{% endblock %}{% block content %}
-<h1>Samples &amp; Participants</h1>
-{% include "_browse_tabs.html" %}
+<h1>Participants</h1>
 <form method="get" class="card filters">
   <label><span class="lbl">P number or UNC ID contains</span><input type="text" name="q" value="{{ q }}"></label>
   <label><span class="lbl">Cohort</span><select name="cohort"><option value="">any</option>{% for c in cohorts %}<option value="{{ c.code }}" {% if cohort == c.code %}selected{% endif %}>{{ c.code }} – {{ c.meaning }}</option>{% endfor %}</select></label>
   <button type="submit">Filter</button>
 </form>
-<table><thead><tr><th>IGI patient ID</th><th>UNC ID</th><th>Cohort</th><th class="num">Collections</th><th class="num">Tubes</th></tr></thead><tbody>
-{% for p in rows %}<tr><td><a href="{{ url_for('participants.detail', participant_id=p.participant_id) }}"><code>{{ p.participant_id }}</code></a></td><td>UNC{{ p.unc_number }}</td><td>{{ p.cohort_code }} <span class="muted">{{ meanings.cohort.get(p.cohort_code,'') }}</span></td><td class="num">{{ p.n_collections }}</td><td class="num">{{ p.n_samples }}</td></tr>
-{% else %}<tr><td colspan="5" class="muted">No participants yet.</td></tr>{% endfor %}
+<p class="muted small">Open a participant for their clinical details, HLA alleles, sequencing libraries (and re-running QC) and workflows. Their tubes are under <a href="{{ url_for('main.browse') }}">Samples</a>.</p>
+<table><thead><tr><th>IGI patient ID</th><th>UNC ID</th><th>Cohort</th><th>Sex</th><th>Tumor type</th><th>HLA</th><th class="num">Tubes</th><th class="num">Libraries</th><th class="num">Blocked</th></tr></thead><tbody>
+{% for p in rows %}<tr><td><a href="{{ url_for('participants.detail', participant_id=p.participant_id) }}"><code>{{ p.participant_id }}</code></a></td><td>UNC{{ p.unc_number }}</td><td>{{ p.cohort_code }} <span class="muted">{{ meanings.cohort.get(p.cohort_code,'') }}</span></td><td>{{ p.sex or '' }}</td><td>{{ p.tumor_type or '' }}{% if p.oncotree_code %} <code>{{ p.oncotree_code }}</code>{% endif %}</td><td>{% if p.hla_alleles %}class I{% if p.hla_class_ii_alleles %} + II{% endif %}{% endif %}</td><td class="num">{{ p.n_samples }}</td><td class="num">{{ p.n_libraries or '' }}</td><td class="num">{% if p.n_blocked %}<span class="pl st-blocked">{{ p.n_blocked }}</span>{% endif %}</td></tr>
+{% else %}<tr><td colspan="9" class="muted">No participants yet.</td></tr>{% endfor %}
 </tbody></table>
 {% endblock %}

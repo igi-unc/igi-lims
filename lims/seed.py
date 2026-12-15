@@ -1,6 +1,15 @@
 """Initial controlled vocabularies and derivation rules. Edit via the admin UI after first load."""
 
 CODES = {
+    # Why a workflow is run again. People pick one when re-running; a new reason they type joins the list.
+    "run_reason": [
+        ("R001", "Workflow or QC thresholds updated"),
+        ("R002", "Earlier run failed or was incomplete"),
+        ("R003", "New or corrected input data"),
+        ("R004", "Reference or annotation update"),
+        ("R005", "Requested by the investigator"),
+        ("R006", "Testing or validation"),
+    ],
     "cohort": [
         ("MP", "Malignant pleural effusion study"),
         ("DG", "Canine comparative oncology"),

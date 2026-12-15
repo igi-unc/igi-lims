@@ -130,7 +130,8 @@ def launch_run(conn, user, d):
     ids = d.get("library_ids")
     if isinstance(ids, str):
         ids = [int(x) for x in ids.replace(",", " ").split() if x.isdigit()]
-    return A.launch_run(conn, user, d.get("participant"), d.get("workflow"), d.get("reason"), ids or None)
+    return A.launch_run(conn, user, d.get("participant"), d.get("workflow"), d.get("reason"), ids or None,
+                        reason_code=d.get("reason_code") or None)
 
 
 @bp.route("/participants/<pid>/qc/rerun", methods=("POST",))
@@ -146,7 +147,7 @@ def rerun_qc(conn, user, d, pid):
         ids = [int(x) for x in tokens]
     if ids is not None and not (isinstance(ids, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in ids)):
         raise A.Invalid("library_ids must be a list of library ids")
-    return A.rerun_qc(conn, user, pid, d.get("reason"), ids or None)
+    return A.rerun_qc(conn, user, pid, d.get("reason"), ids or None, reason_code=d.get("reason_code") or None)
 
 
 @bp.route("/runs/<rid>/retry", methods=("POST",))
