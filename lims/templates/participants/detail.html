@@ -92,6 +92,40 @@
 </script>{% endif %}
 {% else %}<p class="muted">No sequencing libraries yet.</p>{% endif %}
 </div>
+{% if launchable %}<div class="card" id="start">
+<h2>Start a workflow</h2>
+<p class="muted small">Starts a workflow on this participant's eligible libraries now, whatever its automatic rules say; the reason is recorded with the run.</p>
+<table class="compact"><thead><tr><th>Workflow</th><th>Libraries</th><th></th></tr></thead><tbody>
+{% for w in launchable %}<tr><td>{{ w.workflow }} <span class="muted small">{{ w.version }} · {{ w.runner }}{% if w.auto %} · also starts automatically{% endif %}</span></td>
+<td>{% if w.ready %}{% for l in w.libraries %}<code>L{{ l.library_id }}</code> <span class="muted small">{{ l.library_type }}</span>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">{{ w.why }}</span>{% endif %}</td>
+<td>{% if w.ready and g.user.role != 'viewer' %}<form class="start-wf" data-workflow="{{ w.workflow }}" data-libs="{{ w.libraries|map(attribute='library_id')|join(',') }}"><input name="reason" required size="30" placeholder="reason" aria-label="Reason for starting {{ w.workflow }}"> <button class="btn">Start {{ w.workflow }}</button></form>{% endif %}</td></tr>{% endfor %}
+</tbody></table>
+<p id="start-error" class="flash error" hidden></p>
+{% if g.user.role != 'viewer' %}<script>
+(function () {
+  var box = document.getElementById("start-error");
+  document.querySelectorAll("form.start-wf").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var wf = form.getAttribute("data-workflow"), ids = form.getAttribute("data-libs").split(",").map(Number);
+      if (!window.confirm("Start " + wf + " on " + ids.map(function (i) { return "L" + i; }).join(", ") + "?")) return;
+      var button = form.querySelector("button");
+      button.disabled = true;
+      fetch("{{ url_for('automation.launch_run') }}", {method: "POST", credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({participant: "{{ p.participant_id }}", workflow: wf, library_ids: ids, reason: form.reason.value.trim()})})
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
+        .then(function (res) {
+          if (res.ok && res.body.run_id) { window.location = "{{ url_for('analysis.run', run_id='RUNID') }}".replace("RUNID", res.body.run_id); return; }
+          button.disabled = false;
+          box.hidden = false;
+          box.textContent = (res.body && (res.body.error || (res.body.problems || []).join("; "))) || ("The LIMS answered " + res.status + ".");
+        });
+    });
+  });
+})();
+</script>{% endif %}
+</div>{% endif %}
 <div class="card">
 <h2>Workflow runs</h2>
 {% if runs %}

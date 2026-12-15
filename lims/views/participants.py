@@ -101,6 +101,7 @@ def detail(participant_id):
                            labels={c["collection_id"]: svc.collection_label(c) for c in collections},
                            hla_alleles=hla.as_list(p["hla_alleles"]), hla_ii=hla.as_list(p["hla_class_ii_alleles"]),
                            runs=runs, libraries=libraries, qc_active=qc_active, rerun_states=A.RERUN_QC_STATES,
+                           launchable=A.launchable(conn, participant_id),
                            sexes=SEXES)
 
 

@@ -1734,6 +1734,7 @@ def launch_run(conn, user, participant, workflow, reason, library_ids=None):
         if missing:
             raise Invalid("not usable for this workflow: " + ", ".join(f"L{x}" for x in sorted(missing)))
         libs = chosen
+    libs = _required_only(wfs[workflow], libs, library_ids)
     if not libs:
         raise Invalid(f"{participant} has no {' or '.join(states)} libraries")
     by_type = {}
@@ -1757,6 +1758,53 @@ def launch_run(conn, user, participant, workflow, reason, library_ids=None):
     rid = _insert_run(conn, user, workflow, wf["version"], wf["runner"], participant, ids, key, "manual", {},
                       sorted(set(input_bypasses)) + [bid], supersedes=prev["id"] if prev else None)
     return run_dict(conn, _run_row(conn, rid))
+
+
+def _required_only(wf, libs, library_ids=None):
+    """A workflow with include: required_only takes only libraries of the types its requires groups name, and
+    needs one for each group."""
+    groups = wf.get("requires") or []
+    if wf.get("include") != "required_only" or not groups:
+        return libs
+    allowed = {t for g in groups for t in g["any_of"]}
+    if library_ids:
+        bad = [f"L{l['id']} is {l['library_type']}" for l in libs if l["library_type"] not in allowed]
+        if bad:
+            raise Invalid(["this workflow does not take " + ", ".join(bad)])
+    libs = [l for l in libs if l["library_type"] in allowed]
+    missing = [" or ".join(g["any_of"]) for g in groups if not any(l["library_type"] in g["any_of"] for l in libs)]
+    if missing:
+        raise Invalid(["needs an eligible library of each of: " + "; ".join(missing)])
+    return libs
+
+
+def launchable(conn, participant):
+    """[{workflow, version, runner, ready, why, libraries}] for the workflows a person starts (not QC): whether the
+    participant's eligible libraries meet each one's requirements, for the participant page."""
+    out = []
+    libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
+                        "AND l.state='eligible' ORDER BY l.id", (participant,)).fetchall()
+    for name, wf in workflow_config()["workflows"].items():
+        if wf.get("trigger") == "on_confirmation":
+            continue
+        item = {"workflow": name, "version": wf["version"], "runner": wf["runner"], "auto": bool(wf.get("auto", True)),
+                "ready": True, "why": None, "libraries": []}
+        try:
+            chosen = _required_only(wf, libs)
+            types = {}
+            for l in chosen:
+                types.setdefault(l["library_type"], []).append(l["id"])
+            dups = {t: ids for t, ids in types.items() if len(ids) > 1}
+            if dups:
+                raise Invalid(["choose one library per type: " + "; ".join(
+                    f"{t}: " + ", ".join(f"L{i}" for i in ids) for t, ids in sorted(dups.items()))])
+            if not chosen:
+                raise Invalid(["no eligible libraries"])
+            item["libraries"] = [{"library_id": l["id"], "library_type": l["library_type"]} for l in chosen]
+        except Invalid as e:
+            item.update(ready=False, why="; ".join(e.problems))
+        out.append(item)
+    return out
 
 
 RERUN_QC_STATES = ("blocked", "eligible", "confirmed")

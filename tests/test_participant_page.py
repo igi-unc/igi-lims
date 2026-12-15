@@ -131,3 +131,27 @@ def test_clinical_details_and_class_ii_reach_the_worker(app, worker, client, tub
     login(client, "vic")
     assert "Record clinical details" not in client.get("/participants/P101").get_data(as_text=True)
     assert client.post("/participants/P101/clinical", data={"sex": "female"}).status_code in (302, 403)
+
+
+def test_start_a_workflow_on_the_libraries_it_requires(app, worker, client, tubes):
+    L = confirmed(worker, client, tubes)
+    wes, rna = _qc_done(app, worker, L)
+    page = client.get("/participants/P101").get_data(as_text=True)
+    assert "Start a workflow" in page
+    assert "needs an eligible library of each of: nd-wes-normal; ar-rna-tumor" in page          # immunonx
+    assert "Start immunonx" not in page and "Start rna_quant" not in page                      # RNA is blocked
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "immunonx", "reason": "try"})
+    assert r.status_code == 400 and "nd-wes-normal" in r.get_json()["problems"][0]
+
+    # the RNA admitted: rna_quant takes the RNA only, not the eligible WES
+    assert client.post(f"/libraries/{rna}/bypass", json={"gate": "qc_status", "reason": "fine for a test"}).status_code == 200
+    page = client.get("/participants/P101").get_data(as_text=True)
+    assert f'data-workflow="rna_quant" data-libs="{rna}"' in page
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "reason": "x",
+                                          "library_ids": [wes, rna]})
+    assert r.status_code == 400 and "does not take" in r.get_json()["problems"][0]
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "reason": "first look",
+                                          "library_ids": [rna]})
+    assert r.status_code == 200 and r.get_json()["input_library_ids"] == [rna] and r.get_json()["trigger"] == "manual"
+    with app.app_context():
+        assert [w["workflow"] for w in A.launchable(get_db(), "P101")] == ["lens", "rna_quant", "immunonx"]
