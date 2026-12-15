@@ -331,6 +331,11 @@ def read_set(name):
 
 
 def _choice(lib, note):
+    if lib.get("topup_of"):
+        bits = [f"top-up of {lib['library']}", lib["library_type"] or "type not set"]
+        if lib["lims_number"]:
+            bits.append(f"tube {lib['lims_number']}")
+        return {"value": f"lib:{lib['library_id']}", "label": " · ".join(bits) + f" ({note}; gets a new output ID)"}
     bits = [lib["output_id"] or "no output ID yet", lib["library_type"] or "type not set"]
     if lib["lims_number"]:
         bits.append(f"tube {lib['lims_number']}")
@@ -356,7 +361,16 @@ def _delivery_card(conn, d, now, waiting_libs):
     for lib in libs.values():
         note = "proposed" if lib["submitted_at"] else "proposed, no submission recorded"
         groups.setdefault(lib["participant"] or "", []).append(_choice(lib, note) | {
-            "new": not lib["submitted_at"], "lims_number": lib["lims_number"] or "", "library_type": lib["library_type"] or ""})
+            "new": not lib["submitted_at"] and not lib["topup_of"], "lims_number": lib["lims_number"] or "",
+            "library_type": lib["library_type"] or ""})
+    # More data for a library that already has some (a top-up), for the participants in this delivery
+    for pid in sorted({lib["participant"] for lib in libs.values() if lib["participant"]}):
+        for r in conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
+                              "AND l.topup_of IS NULL AND l.state IN (%s) ORDER BY l.id" % ",".join("?" * len(A.HAS_DATA)),
+                              (pid,) + A.HAS_DATA):
+            groups[pid].append({"value": f"topup:{r['id']}", "new": False,
+                                "label": f"Top-up of {A.lib_name(r)} · {r['library_type']} ({A.fmt('lib', r['id'])}; "
+                                         "gets a new output ID)"})
     for lib in waiting_libs:
         groups.setdefault(lib["participant"] or "", []).append(_choice(lib, "submitted, waiting for data") | {"new": False})
     rows = []

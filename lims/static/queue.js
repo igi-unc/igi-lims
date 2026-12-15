@@ -81,6 +81,7 @@
         var isNew = v === "new" || opt.getAttribute("data-new") === "1";
         var lib = {};
         if (v.indexOf("lib:") === 0) lib.library_id = Number(v.slice(4));
+        if (v.indexOf("topup:") === 0) lib.topup_of = Number(v.slice(6));
         if (isNew) {
           var lims = tr.querySelector(".qd-lims").value.trim(), type = tr.querySelector(".qd-type").value;
           if (!/^[0-9]{1,6}$/.test(lims)) local.push(name + ": enter the tube's LIMS number.");
@@ -91,7 +92,8 @@
         var why = tr.querySelector(".qd-why").value.trim();
         if (why) lib.reason = why;
         if (v !== (tr.getAttribute("data-guess") || "")) changed.push(name);
-        var key = lib.library_id ? "lib:" + lib.library_id : "new:" + lib.lims_number + "|" + lib.library_type;
+        var key = lib.library_id ? "lib:" + lib.library_id : (lib.topup_of ? "topup:" + lib.topup_of
+                                                                            : "new:" + lib.lims_number + "|" + lib.library_type);
         if (!byKey[key]) { byKey[key] = lib; lib.files = []; order.push(key); labels[key] = isNew ? "new " + (lib.library_type || "") + " library, tube " + (lib.lims_number || "?") : opt.text.replace(/ \(.*\)$/, ""); }
         else if (lib.reason && !byKey[key].reason) byKey[key].reason = lib.reason;
         byKey[key].files.push.apply(byKey[key].files, files);
