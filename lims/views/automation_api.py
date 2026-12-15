@@ -181,6 +181,13 @@ def patch_notification(conn, nid):
     return jsonify(A.report_notification(conn, A.parse("n", nid), _body()))
 
 
+@bp.route("/automation/plans")
+@worker_token
+def automation_plans(conn):
+    from .. import groups as G
+    return jsonify({"plans": G.plans(conn)})
+
+
 @bp.route("/automation/state")
 @worker_token
 def automation_state(conn):

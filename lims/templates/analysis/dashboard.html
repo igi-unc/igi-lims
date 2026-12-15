@@ -58,6 +58,15 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 <p class="muted small">Submitted → data in → confirmed by a person → QC → eligible → analysis workflows → results summarized → reports. A library that fails QC or the identity check leaves the line as blocked until a person admits it. Click a stage to list its libraries; a stage with fewer than 10 lists them on hover.</p>
 </div>
 
+{% if ready %}<div class="card" id="ready">
+<h2>Ready to start, or nearly</h2>
+<p class="muted small">Workflows a participant's analysis group could run and has not run on these libraries. Those that start by themselves do so once nothing waits; start any of them, or let a workflow type HLA itself, on the participant's page.</p>
+<table class="compact"><thead><tr><th>Participant</th><th>Group</th><th>Workflow</th><th>Status</th><th></th></tr></thead><tbody>
+{% for p in ready %}<tr><td>{{ p.participant }}</td><td><code>{{ p.group }}</code></td><td>{{ p.workflow }}</td>
+<td>{% if p.ready %}ready · {{ p.input_library_ids|length }} sequencing data{% else %}<span class="muted">{{ p.why }}</span>{% endif %}</td>
+<td><a class="btn small" href="{{ url_for('participants.detail', participant_id=p.participant) }}#start">{{ 'Start…' if p.ready else 'Open…' }}</a></td></tr>{% endfor %}
+</tbody></table></div>{% endif %}
+
 <div class="card">
 <h2>Workflow runs in progress</h2>
 {% if d.active %}

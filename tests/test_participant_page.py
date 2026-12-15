@@ -148,7 +148,7 @@ def test_start_a_workflow_on_the_libraries_it_requires(app, worker, client, tube
     # the RNA admitted: rna_quant takes the RNA only, not the eligible WES
     assert client.post(f"/libraries/{rna}/bypass", json={"gate": "qc_status", "reason": "fine for a test"}).status_code == 200
     page = client.get("/participants/P101").get_data(as_text=True)
-    assert f'data-workflow="rna_quant" data-libs="{rna}"' in page
+    assert f'data-workflow="rna_quant" data-group="T0" data-libs="{rna}"' in page
     r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "reason": "x",
                                           "library_ids": [wes, rna]})
     assert r.status_code == 400 and "does not take" in r.get_json()["problems"][0]

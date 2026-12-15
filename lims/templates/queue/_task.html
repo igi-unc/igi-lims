@@ -27,6 +27,10 @@
 {%- if t.action and t.action.type == 'withdraw' %}<details><summary class="small">Withdraw one of the {{ t.action.libraries|length }} {{ t.action.library_type }} libraries…</summary>
   {% for x in t.action.libraries %}<form class="qw qinline" data-library="{{ x.library_id }}"><span class="pl st-{{ x.state }}">{{ x.label }}</span>
     <input name="reason" placeholder="why it should not be used" size="22" required> <button type="submit" class="small secondary">Withdraw</button></form>{% endfor %}</details>{% endif %}
+{%- if t.action and t.action.type == 'hla' and t.action.workflows %}<details><summary class="small">Let the workflow type HLA itself…</summary>
+  <form class="qa qinline" data-url="{{ url_for('automation.let_workflow_type_hla', pid=t.action.participant) }}" data-done="The workflow starts without recorded alleles and types HLA from the reads; your reason is recorded.">
+    <select name="workflow" aria-label="Workflow">{% for w in t.action.workflows %}<option>{{ w }}</option>{% endfor %}</select>
+    <input name="reason" placeholder="why without recorded alleles" size="26" required> <button type="submit" class="small secondary">Start without alleles</button></form></details>{% endif %}
 {%- endmacro %}
 
 {% macro manage(t, owners) -%}

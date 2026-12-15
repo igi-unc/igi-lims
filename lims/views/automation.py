@@ -131,7 +131,55 @@ def launch_run(conn, user, d):
     if isinstance(ids, str):
         ids = [int(x) for x in ids.replace(",", " ").split() if x.isdigit()]
     return A.launch_run(conn, user, d.get("participant"), d.get("workflow"), d.get("reason"), ids or None,
-                        reason_code=d.get("reason_code") or None)
+                        reason_code=d.get("reason_code") or None, group=d.get("group") or None)
+
+
+def _ids(d):
+    ids = d.get("library_ids")
+    if isinstance(ids, str):
+        ids = [x for x in ids.replace(",", " ").split()]
+    if ids is None:
+        return None
+    if not isinstance(ids, list) or not all(str(x).isdigit() for x in ids):
+        raise A.Invalid("library_ids must be library ids")
+    return [int(x) for x in ids]
+
+
+@bp.route("/participants/<pid>/groups", methods=("POST",))
+@writer_required
+@action
+def create_group(conn, user, d, pid):
+    """{name, library_ids}: a new analysis group (a condition, or a timepoint the defaults do not split)."""
+    from .. import groups as G
+    G.sync(conn, pid, user)
+    return {"group_id": G.create(conn, user, pid, d.get("name"), _ids(d) or [])}
+
+
+@bp.route("/participants/<pid>/groups/<int:gid>", methods=("POST",))
+@writer_required
+@action
+def update_group(conn, user, d, pid, gid):
+    """{name?, library_ids?}: rename a group or choose its libraries (the LIMS then stops managing them)."""
+    from .. import groups as G
+    G.update(conn, user, pid, gid, name=d.get("name") or None, library_ids=_ids(d))
+    return {"group_id": gid}
+
+
+@bp.route("/participants/<pid>/groups/<int:gid>/remove", methods=("POST",))
+@writer_required
+@action
+def remove_group(conn, user, d, pid, gid):
+    from .. import groups as G
+    G.remove(conn, user, pid, gid)
+    return {"group_id": gid}
+
+
+@bp.route("/participants/<pid>/hla/workflow-types", methods=("POST",))
+@writer_required
+@action
+def let_workflow_type_hla(conn, user, d, pid):
+    """{workflow, reason | reason_code}: start the workflow without recorded HLA alleles; it types them itself."""
+    return A.let_workflow_type_hla(conn, user, pid, d.get("workflow"), d.get("reason"), d.get("reason_code") or None)
 
 
 @bp.route("/participants/<pid>/qc/rerun", methods=("POST",))

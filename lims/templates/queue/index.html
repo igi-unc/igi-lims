@@ -58,9 +58,9 @@
 {% if q.blocked %}
 <div class="card" id="blocked">
 <h2>Blocked libraries</h2>
-<p class="muted small">A library is blocked when its QC result or identity check failed. Admitting it records a bypass with your reason; the recorded result is kept. Withdrawing it takes it out of every future run and flags the runs that used it; its files stay in the data bucket.</p>
+<p class="muted small">A library is blocked when its QC result or identity check failed. Re-running QC checks it again with the current QC workflow (for example after thresholds changed). Admitting it records a bypass with your reason; the recorded result is kept. Withdrawing it takes it out of every future run and flags the runs that used it; its files stay in the data bucket.</p>
 <table class="compact">
-<thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th>{% if can_act %}<th>Admit it anyway</th><th>Or withdraw it</th>{% endif %}</tr></thead>
+<thead><tr><th>Library</th><th>Participant</th><th>Why</th><th>Waiting</th>{% if can_act %}<th>Re-run QC</th><th>Admit it anyway</th><th>Or withdraw it</th>{% endif %}</tr></thead>
 <tbody>
 {% for x in q.blocked %}
 <tr>
@@ -68,7 +68,13 @@
   <td>{% if x.participant %}<a href="{{ url_for('participants.detail', participant_id=x.participant) }}">{{ x.participant }}</a>{% endif %}</td>
   <td>{{ x.why }}</td>
   <td class="small">{{ x.waiting }}</td>
-  {% if can_act %}<td>
+  {% if can_act %}<td>{% if x.participant %}
+    <form class="qa qinline" data-url="{{ url_for('automation.rerun_qc', pid=x.participant) }}" data-done="QC queued again; the worker starts it within a few minutes.">
+      <input type="hidden" name="library_ids" value="{{ x.library_id }}">
+      <input name="reason" placeholder="why, e.g. thresholds updated" size="22" list="run-reasons" required>
+      <button type="submit" class="small">Re-run QC</button>
+    </form>{% endif %}
+  </td><td>
     {% if x.failing %}
     <form class="qb qinline" data-library="{{ x.library_id }}">
       <select name="gate">{% for f in x.failing %}<option value="{{ f.gate }}">{{ f.label }} ({{ f.status }})</option>{% endfor %}</select>
@@ -86,6 +92,7 @@
 </tr>
 {% endfor %}
 </tbody></table>
+<datalist id="run-reasons">{% for r in q.run_reasons %}<option value="{{ r }}">{% endfor %}</datalist>
 </div>
 {% endif %}
 

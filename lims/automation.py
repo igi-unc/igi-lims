@@ -37,7 +37,7 @@ GATES = ("delivery_verification", "association_check", "qc_status", "same_person
 EVIDENCE = ("output_id", "lims_number", "sample_id", "sample_sheet", "none")
 TASK_KINDS = ("delivery_incomplete", "delivery_no_manifest", "file_mismatch", "file_unlisted", "promotion_failed",
               "identity_failed", "duplicate_library_type", "library_withdrawn", "library_blocked", "run_failed",
-              "run_stale", "missing_slack_id", "checksum_failed")
+              "run_stale", "missing_slack_id", "checksum_failed", "hla_alleles_needed")
 SUBJECT_TYPES = ("delivery", "delivery_file", "library", "participant", "run")
 ASSIGNEE_ROLES = ("admins", "confirmers", "subscribers_deliveries", "subscribers_runs")
 
@@ -803,7 +803,7 @@ def run_dict(conn, r):
             "batch_job_id": r["batch_job_id"], "workflows_uri": r["workflows_uri"], "results_uri": r["results_uri"],
             "supersedes": fmt("r", r["supersedes"]), "bypass_ids": json.loads(r["bypass_ids_json"]),
             "cancel_requested": bool(r["cancel_requested"]), "fresh": bool(r["fresh"]), "flagged": bool(r["flagged"]),
-            "created_at": r["created_at"],
+            "group": (json.loads(r["params_json"] or "{}") or {}).get("group"), "created_at": r["created_at"],
             "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"], "progress": run_progress(r)}
 
 
@@ -883,6 +883,18 @@ def create_run(conn, body):
             problems.append(f"library {lid} does not belong to {part}")
         elif lib["state"] not in allowed:
             problems.append(f"library {lid} is {lib['state']}; {wf} takes {' or '.join(allowed)} libraries")
+    grp = body["params"].get("group") if isinstance(body["params"], dict) else None
+    if grp is not None:
+        from . import groups as G
+        g = G.group_row(conn, part, grp) if isinstance(grp, str) else None
+        if g is None:
+            problems.append(f"params.group: {part} has no analysis group {grp!r}")
+        else:
+            roots = G.member_roots(conn, g["id"])
+            rows = [_row(conn, "SELECT * FROM library WHERE id=?", (lid,)) for lid in ids]
+            outside = [r["id"] for r in rows if r is not None and root_id(r) not in roots]
+            if outside:
+                problems.append(f"params.group: not in group {grp}: " + ", ".join(fmt("lib", x) for x in outside))
     key = idempotency_key(wf, ver, ids, body["params"])
     if body["idempotency_key"] != key:
         problems.append("idempotency_key does not match the workflow, version, inputs and params (contracts/README.md)")
@@ -1966,11 +1978,12 @@ def _unmet(wf, libs):
             if not any(l["library_type"] in g["any_of"] for l in libs)]
 
 
-def launch_run(conn, user, participant, workflow, reason=None, library_ids=None, reason_code=None):
-    """A person starts a workflow on the participant's usable libraries (one per type). The run is queued; the worker
-    launches it on its next tick. A first run whose requirements are met needs no reason. A re-run (the workflow
-    ran for this participant before) needs one, as does a start without the required libraries (a launch-conditions
-    bypass)."""
+def launch_run(conn, user, participant, workflow, reason=None, library_ids=None, reason_code=None, group=None):
+    """A person starts a workflow on one analysis group's usable libraries (one per type). The run is queued; the
+    worker launches it on its next tick. A first run whose requirements are met needs no reason. A re-run (the
+    workflow ran for this group before) needs one, as does a start without the required libraries (a
+    launch-conditions bypass). group: the group's name; may be left out when the participant has one group."""
+    from . import groups as G
     wfs = workflow_config()["workflows"]
     if workflow not in wfs:
         raise Invalid("no such workflow")
@@ -1979,6 +1992,18 @@ def launch_run(conn, user, participant, workflow, reason=None, library_ids=None,
     states = _input_states(workflow)
     libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
                         "AND l.state IN (%s) ORDER BY l.id" % ",".join("?" * len(states)), (participant,) + states).fetchall()
+    gs = G.sync(conn, participant, user) if wfs[workflow].get("trigger") == "rule" else []   # QC is not per group
+    if group is not None and not gs:
+        raise Invalid(f"{workflow} does not run per analysis group")
+    if group is None and len(gs) > 1:
+        raise Invalid(f"{participant} has {len(gs)} analysis groups: choose one (" + ", ".join(x["name"] for x in gs) + ")")
+    grow = G.group_row(conn, participant, group) if group is not None else \
+        (G.group_row(conn, participant, gs[0]["name"]) if gs else None)
+    if group is not None and grow is None:
+        raise Invalid(f"{participant} has no analysis group {group!r}")
+    if grow is not None:
+        roots = G.member_roots(conn, grow["id"])
+        libs = [l for l in libs if root_id(l) in roots]
     if library_ids:
         chosen = [l for l in libs if l["id"] in set(library_ids)]
         missing = set(library_ids) - {l["id"] for l in chosen}
@@ -1992,19 +2017,20 @@ def launch_run(conn, user, participant, workflow, reason=None, library_ids=None,
     _one_library_per_type(conn, libs)
     ids = [l["id"] for l in libs]
     wf = wfs[workflow]
-    prev = _row(conn, "SELECT id FROM workflow_run WHERE participant_id=? AND workflow=? ORDER BY id DESC LIMIT 1",
-                (participant, workflow))
+    gname = grow["name"] if grow is not None else None
+    prev = next((r for r in conn.execute("SELECT * FROM workflow_run WHERE participant_id=? AND workflow=? ORDER BY id DESC",
+                                         (participant, workflow)) if (G.run_group(r) or "T0") == (gname or "T0")), None)
     unmet = _unmet(wf, libs)
     why = run_reason(conn, user, reason, reason_code)
     if (prev or unmet) and not why:
         raise Invalid("say why " + ("it runs again" if prev else "it runs without " + "; ".join(unmet))
                       + ": pick a reason or type a new one")
-    params = {}
+    params = {"group": gname} if gname else {}
     key = idempotency_key(workflow, wf["version"], ids, params)
     if _row(conn, "SELECT 1 FROM workflow_run WHERE idempotency_key=?", (key,)):
         n = _row(conn, "SELECT count(*) AS n FROM workflow_run WHERE participant_id=? AND workflow=?",
                  (participant, workflow))["n"]
-        params = {"rerun": n + 1}               # these libraries ran before: a new run, not an attempt of that one
+        params = dict(params, rerun=n + 1)      # these libraries ran before: a new run, not an attempt of that one
         key = idempotency_key(workflow, wf["version"], ids, params)
     bypass_ids = sorted({fmt("b", b["id"]) for lid in ids for b in _library_bypasses(conn, lid)})
     if unmet:
@@ -2048,29 +2074,64 @@ def _one_library_per_type(conn, libs):
 
 
 def launchable(conn, participant):
-    """[{workflow, version, runner, ready, why, libraries}] for the workflows a person starts (not QC): whether the
-    participant's eligible libraries meet each one's requirements, for the participant page."""
+    """[{group, workflow, version, runner, ready, why, libraries, unmet, rerun, auto, hla}] for the workflows a person
+    starts (not QC), per analysis group: whether the group's eligible libraries meet each one's requirements, for the
+    participant page. hla: 'waiting' when an automatic start waits for HLA alleles (bypassable when the workflow
+    types HLA itself), 'typed' when a person let the workflow type them, None otherwise."""
+    from . import groups as G
     out = []
-    libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
-                        "AND l.state='eligible' ORDER BY l.id", (participant,)).fetchall()
-    for name, wf in workflow_config()["workflows"].items():
-        if wf.get("trigger") == "on_confirmation":
-            continue
-        item = {"workflow": name, "version": wf["version"], "runner": wf["runner"], "ready": True, "why": None, "libraries": [], "unmet": [],
-                "rerun": _row(conn, "SELECT 1 FROM workflow_run WHERE participant_id=? AND workflow=?",
-                              (participant, name)) is not None}
-        try:
-            chosen = _required_only(wf, libs)
-            _one_library_per_type(conn, chosen)
-            if not chosen:
-                raise Invalid(["no eligible libraries"])
-            item["libraries"] = [{"library_id": l["id"], "library_type": l["library_type"], "output_id": l["output_id"]}
-                                 for l in chosen]
-            item["unmet"] = _unmet(wf, chosen)
-        except Invalid as e:
-            item.update(ready=False, why="; ".join(e.problems))
-        out.append(item)
+    gs = G.sync(conn, participant)
+    runs = conn.execute("SELECT * FROM workflow_run WHERE participant_id=? ORDER BY id DESC", (participant,)).fetchall()
+    for g in gs:
+        for name, wf in workflow_config()["workflows"].items():
+            if wf.get("trigger") == "on_confirmation":
+                continue
+            r = G.readiness(conn, participant, g, name, wf)
+            item = {"group": g["name"], "workflow": name, "version": wf["version"], "runner": wf["runner"],
+                    "ready": bool(r["libraries"]), "why": r["why"] if not r["libraries"] else None, "unmet": r["unmet"],
+                    "libraries": [{"library_id": l["id"], "library_type": l["library_type"], "output_id": l["output_id"]}
+                                  for l in r["libraries"]],
+                    "rerun": any(x["workflow"] == name and (G.run_group(x) or "T0") == g["name"] for x in runs),
+                    "auto": bool(wf.get("auto")) and wf.get("trigger") == "rule",
+                    "hla": "waiting" if G.needs_hla(conn, participant, name, wf) else
+                           ("typed" if wf.get("hla_alleles") == "required" and G.hla_bypass(conn, participant, name)
+                            and G.needs_hla(conn, participant, name, dict(wf, hla_typing=False)) else None),
+                    "hla_typing": bool(wf.get("hla_typing"))}
+            out.append(item)
     return out
+
+
+def let_workflow_type_hla(conn, user, participant, workflow, reason=None, reason_code=None):
+    """A person lets a workflow that types HLA itself start without recorded alleles: a launch-conditions bypass
+    (subject hla_alleles) that the automatic start honours. Closes the HLA task when nothing else waits."""
+    from . import groups as G
+    wf = workflow_config()["workflows"].get(workflow)
+    if wf is None:
+        raise Invalid("no such workflow")
+    if _row(conn, "SELECT 1 FROM participant WHERE participant_id=? AND deleted_at IS NULL", (participant,)) is None:
+        raise NotFound("no such participant")
+    if wf.get("hla_alleles") != "required":
+        raise Invalid(f"{workflow} does not wait for HLA alleles")
+    if not wf.get("hla_typing"):
+        raise Invalid(f"{workflow} cannot type HLA itself: record the participant's alleles")
+    why = run_reason(conn, user, reason, reason_code)
+    if not why:
+        raise Invalid("say why it should run without recorded alleles")
+    if not G.hla_bypass(conn, participant, workflow):
+        _bypass(conn, user, "launch_conditions", "hla_alleles", participant, why, workflow=workflow)
+    close_hla_task(conn, user, participant)
+    return {"participant": participant, "workflow": workflow}
+
+
+def close_hla_task(conn, user, participant):
+    """Closes the participant's HLA task when no automatic workflow still waits for alleles."""
+    from . import groups as G
+    wfs = workflow_config()["workflows"]
+    if any(G.needs_hla(conn, participant, n, w) for n, w in wfs.items() if w.get("auto") and w.get("trigger") == "rule"):
+        return
+    t = _row(conn, "SELECT * FROM task WHERE dedupe_key=? AND state='open'", (f"hla_alleles_needed:{participant.lower()}",))
+    if t is not None:
+        close_task(conn, t["id"], user, "HLA alleles recorded or left to the workflow")
 
 
 RERUN_QC_STATES = ("blocked", "eligible", "confirmed")

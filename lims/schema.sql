@@ -536,3 +536,23 @@ CREATE TABLE IF NOT EXISTS automation_state (
     updated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     updated_by           TEXT
 );
+
+-- An analysis group: a participant's libraries analysed together (LENS's Group: T0, T1, ... for timepoints or
+-- conditions). By default one per collection holding tumor libraries, with every normal (lims/groups.py).
+CREATE TABLE IF NOT EXISTS analysis_group (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id  TEXT NOT NULL REFERENCES participant(participant_id),
+    name            TEXT NOT NULL,                    -- the manifest's Group
+    collection_id   INTEGER REFERENCES collection(collection_id),  -- the collection a default group follows
+    managed         INTEGER NOT NULL DEFAULT 1,       -- 1: the LIMS keeps its members; 0: a person chose them
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    deleted_at      TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_group_name ON analysis_group(participant_id, name) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS analysis_group_member (
+    group_id    INTEGER NOT NULL REFERENCES analysis_group(id),
+    library_id  INTEGER NOT NULL REFERENCES library(id),   -- the library's first data; its top-ups go with it
+    PRIMARY KEY (group_id, library_id)
+);

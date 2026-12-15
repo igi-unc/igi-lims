@@ -96,13 +96,36 @@
 </script>{% endif %}
 {% else %}<p class="muted">No sequencing libraries yet.</p>{% endif %}
 </div>
+{% if groups %}<div class="card" id="groups">
+<h2>Analysis groups</h2>
+<p class="muted small">Libraries analysed together (LENS's Group). Each collection with tumor libraries gets a group, T0, T1, … in the order received, and every normal joins every group; the LIMS keeps those up to date. Rename a group, choose its libraries (the LIMS then leaves it to you), or add one for a condition. Workflows run once per group.</p>
+<table class="compact"><thead><tr><th>Group</th><th>Libraries</th><th></th></tr></thead><tbody>
+{% for gr in groups %}<tr><td><code>{{ gr.name }}</code>{% if gr.received_date %} <span class="muted small">collection received {{ gr.received_date }}</span>{% endif %}{% if not gr.managed %} <span class="muted small">chosen by a person</span>{% endif %}</td>
+<td>{% for l in gr.libraries %}<code>{{ l.library }}</code> <span class="muted small">{{ l.library_type }}</span>{% if not loop.last %}, {% endif %}{% else %}<span class="muted">none</span>{% endfor %}</td>
+<td>{% if g.user.role != 'viewer' %}<details class="small"><summary>Change…</summary>
+<form class="grp-edit stack" data-url="{{ url_for('automation.update_group', pid=p.participant_id, gid=gr.group_id) }}">
+  <label>Name <input name="name" value="{{ gr.name }}" size="10" maxlength="32"></label>
+  <fieldset><legend>Libraries</legend>{% for l in libraries if not l.topup_of and l.state not in ('submitted', 'proposed', 'withdrawn') %}<label><input type="checkbox" name="lib" value="{{ l.library_id }}"{% if l.library in gr.libraries|map(attribute='library')|list %} checked{% endif %}> {{ l.library }} <span class="muted">{{ l.library_type }}</span></label> {% endfor %}</fieldset>
+  <button class="btn">Save group</button></form>
+<form class="grp-remove" data-url="{{ url_for('automation.remove_group', pid=p.participant_id, gid=gr.group_id) }}" data-name="{{ gr.name }}"><button class="btn secondary">Remove group {{ gr.name }}</button></form>
+</details>{% endif %}</td></tr>{% endfor %}
+</tbody></table>
+{% if g.user.role != 'viewer' %}<details class="small"><summary>Add a group…</summary>
+<form class="grp-edit stack" data-url="{{ url_for('automation.create_group', pid=p.participant_id) }}">
+  <label>Name <input name="name" placeholder="e.g. T2 or post-treatment" size="16" maxlength="32" required></label>
+  <fieldset><legend>Libraries</legend>{% for l in libraries if not l.topup_of and l.state not in ('submitted', 'proposed', 'withdrawn') %}<label><input type="checkbox" name="lib" value="{{ l.library_id }}"> {{ l.library }} <span class="muted">{{ l.library_type }}</span></label> {% endfor %}</fieldset>
+  <button class="btn">Add group</button></form></details>{% endif %}
+<p id="group-error" class="flash error" hidden></p>
+</div>{% endif %}
 {% if launchable %}<div class="card" id="start">
 <h2>Start a workflow</h2>
-<p class="muted small">Only QC starts by itself (when a delivery is confirmed). These workflows run when someone starts them here. A first run needs no reason; running a workflow again does.</p>
-<table class="compact"><thead><tr><th>Workflow</th><th>Data</th><th></th></tr></thead><tbody>
-{% for w in launchable %}<tr><td>{{ w.workflow }} <span class="muted small">{{ w.version }} · {{ w.runner }}</span></td>
+<p class="muted small">QC starts by itself when a delivery is confirmed. A workflow marked <em>starts by itself</em> also starts once a group's libraries are ready and, when it needs them, the participant's HLA alleles are recorded. You can start any of them here. A first run needs no reason; running a workflow again does.</p>
+<table class="compact"><thead><tr><th>Group</th><th>Workflow</th><th>Data</th><th></th></tr></thead><tbody>
+{% for w in launchable %}<tr><td><code>{{ w.group }}</code></td><td>{{ w.workflow }} <span class="muted small">{{ w.version }} · {{ w.runner }}{% if w.auto %} · starts by itself{% endif %}</span>
+{% if w.hla == 'waiting' %}<br><span class="small st-blocked">waits for HLA alleles</span>{% if w.hla_typing and g.user.role != 'viewer' %} <details class="small"><summary>Let {{ w.workflow }} type HLA itself…</summary><form class="hla-skip" data-workflow="{{ w.workflow }}">{{ reason_picker(run_reasons, "Why without recorded alleles") }} <button class="btn secondary">Start without recorded alleles</button></form></details>{% endif %}
+{% elif w.hla == 'typed' %}<br><span class="muted small">types HLA itself (no recorded alleles)</span>{% endif %}</td>
 <td>{% if w.ready %}{% for l in w.libraries %}<code>{{ l.output_id or 'lib-%06d' % l.library_id }}</code> <span class="muted small">{{ l.library_type }}</span>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">{{ w.why }}</span>{% endif %}</td>
-<td>{% if w.ready and g.user.role != 'viewer' %}<form class="start-wf" data-workflow="{{ w.workflow }}" data-libs="{{ w.libraries|map(attribute='library_id')|join(',') }}" data-names="{% for l in w.libraries %}{{ l.output_id or 'lib-%06d' % l.library_id }}{% if not loop.last %}, {% endif %}{% endfor %}">{% if w.rerun or w.unmet %}{{ reason_picker(run_reasons, "Why it runs again" if w.rerun else "Why without " ~ w.unmet|join(', ')) }} {% endif %}<button class="btn">{{ 'Run ' ~ w.workflow ~ ' again' if w.rerun else 'Start ' ~ w.workflow }}</button></form>{% endif %}</td></tr>{% endfor %}
+<td>{% if w.ready and g.user.role != 'viewer' %}<form class="start-wf" data-workflow="{{ w.workflow }}" data-group="{{ w.group }}" data-libs="{{ w.libraries|map(attribute='library_id')|join(',') }}" data-names="{% for l in w.libraries %}{{ l.output_id or 'lib-%06d' % l.library_id }}{% if not loop.last %}, {% endif %}{% endfor %}">{% if w.rerun or w.unmet %}{{ reason_picker(run_reasons, "Why it runs again" if w.rerun else "Why without " ~ w.unmet|join(', ')) }} {% endif %}<button class="btn">{{ 'Run ' ~ w.workflow ~ ' again' if w.rerun else 'Start ' ~ w.workflow }}</button></form>{% endif %}</td></tr>{% endfor %}
 </tbody></table>
 <p id="start-error" class="flash error" hidden></p>
 {% if g.user.role != 'viewer' %}<script>
@@ -114,12 +137,13 @@
       var wf = form.getAttribute("data-workflow"), ids = form.getAttribute("data-libs").split(",").map(Number);
       var why = igiReason(form);
       if (form.querySelector(".reason-pick") && !why) { box.hidden = false; box.textContent = "Say why " + wf + " runs again."; return; }
-      if (!window.confirm("Start " + wf + " on " + form.getAttribute("data-names") + "?")) return;
+      var grp = form.getAttribute("data-group");
+      if (!window.confirm("Start " + wf + " for group " + grp + " on " + form.getAttribute("data-names") + "?")) return;
       var button = form.querySelector("button");
       button.disabled = true;
       fetch("{{ url_for('automation.launch_run') }}", {method: "POST", credentials: "same-origin",
             headers: {"Content-Type": "application/json"},
-            body: JSON.stringify(Object.assign({participant: "{{ p.participant_id }}", workflow: wf, library_ids: ids}, why || {}))})
+            body: JSON.stringify(Object.assign({participant: "{{ p.participant_id }}", workflow: wf, group: grp, library_ids: ids}, why || {}))})
         .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
         .then(function (res) {
           if (res.ok && res.body.run_id) { window.location = "{{ url_for('analysis.run', run_id='RUNID') }}".replace("RUNID", res.body.run_id); return; }
@@ -129,9 +153,53 @@
         });
     });
   });
+  document.querySelectorAll("form.hla-skip").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var wf = form.getAttribute("data-workflow"), why = igiReason(form);
+      if (!why) { box.hidden = false; box.textContent = "Say why " + wf + " should type HLA itself."; return; }
+      if (!window.confirm("Let " + wf + " start for {{ p.participant_id }} without recorded HLA alleles?")) return;
+      fetch("{{ url_for('automation.let_workflow_type_hla', pid=p.participant_id) }}", {method: "POST", credentials: "same-origin",
+            headers: {"Content-Type": "application/json"}, body: JSON.stringify(Object.assign({workflow: wf}, why))})
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
+        .then(function (res) {
+          if (res.ok) { window.location.reload(); return; }
+          box.hidden = false;
+          box.textContent = (res.body && (res.body.error || (res.body.problems || []).join("; "))) || ("The LIMS answered " + res.status + ".");
+        });
+    });
+  });
 })();
 </script>{% endif %}
 </div>{% endif %}
+{% if groups and g.user.role != 'viewer' %}<script>
+(function () {
+  var box = document.getElementById("group-error");
+  function send(url, body) {
+    return fetch(url, {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
+      .then(function (res) {
+        if (res.ok) { window.location.hash = "groups"; window.location.reload(); return; }
+        box.hidden = false;
+        box.textContent = (res.body && (res.body.error || (res.body.problems || []).join("; "))) || ("The LIMS answered " + res.status + ".");
+      });
+  }
+  document.querySelectorAll("form.grp-edit").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var ids = Array.prototype.map.call(form.querySelectorAll("input[name=lib]:checked"), function (c) { return parseInt(c.value, 10); });
+      send(form.getAttribute("data-url"), {name: form.querySelector("input[name=name]").value.trim(), library_ids: ids});
+    });
+  });
+  document.querySelectorAll("form.grp-remove").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (!window.confirm("Remove group " + form.getAttribute("data-name") + "? Its runs are kept; it is not made again.")) return;
+      send(form.getAttribute("data-url"), {});
+    });
+  });
+})();
+</script>{% endif %}
 <div class="card">
 <h2>Workflow runs</h2>
 {% if runs %}
