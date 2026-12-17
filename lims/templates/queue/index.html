@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Queue{% endblock %}
+{% block title %}Task Queue · IGI LIMS{% endblock %}
 {% macro lib(x) -%}
 {%- if x.lims_number -%}<a class="pl st-{{ x.state }}" href="{{ url_for('main.go', q=x.lims_number) }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</a>
 {%- else -%}<span class="pl st-{{ x.state }}">{{ x.label }}{% if x.tag %} <span class="pl-tag">{{ x.tag }}</span>{% endif %}</span>{%- endif -%}
@@ -9,7 +9,7 @@
 {% block content %}
 <div class="card">
 <div class="pd-head">
-  <h1>Queue</h1>
+  <h1>Task Queue</h1>
   <span class="muted small">Everything waiting on a person. {% if not can_act %}Your role can see the queue but not act on it.{% endif %}</span>
 </div>
 {% if not q.count and not q.from_vendor and not q.arriving %}<p class="muted">Nothing is waiting.</p>{% endif %}

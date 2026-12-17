@@ -14,7 +14,7 @@ def test_empty_dashboard_for_every_role(app, client):
     assert r.status_code == 200
     page = r.get_data(as_text=True)
     assert "No workflow runs are queued or running." in page
-    for href, label in (("/queue/", "Queue"), ("/analysis/", "Analysis"), ("/qc/", "QC")):
+    for href, label in (("/queue/", "Task Queue"), ("/analysis/", "Analysis"), ("/qc/", "QC")):
         assert f'href="{href}">{label}' in page             # the menu
     assert "Import QC</a>" not in page and "Sequencing QC</a>" not in page.split("<main>")[0]
     assert "Nothing is waiting." in client.get("/queue/").get_data(as_text=True)

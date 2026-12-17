@@ -44,7 +44,7 @@ aria-expanded="false" aria-controls="pd-list-{{ s.state }}"{% if not (0 < s.n <=
 <ul>{% for x in s.libraries %}<li><span class="pl st-{{ x.state }}">{{ x.label }}</span> <span class="muted">{{ x.library_type or 'type not set' }}{% if x.participant %} · {{ x.participant }}{% endif %}</span></li>{% endfor %}</ul></template>{% endif %}
 <section class="pd-list" id="pd-list-{{ s.state }}" hidden>
   <h3>{{ s.label }} <span class="muted small">{{ s.n }} librar{{ 'y' if s.n == 1 else 'ies' }} · {{ s.help }}</span></h3>
-  {% if s.state == 'blocked' and s.n %}<p class="small">A person admits a blocked library (or leaves it blocked) in the <a href="{{ url_for('queue.index') }}">Queue</a>.</p>{% endif %}
+  {% if s.state == 'blocked' and s.n %}<p class="small">A person admits a blocked library (or leaves it blocked) in the <a href="{{ url_for('queue.index') }}">Task Queue</a>.</p>{% endif %}
   {% if s.libraries %}
   <table class="compact"><thead><tr><th>Library</th><th>Type</th><th>Participant</th><th>LIMS number</th></tr></thead><tbody>
   {% for x in s.libraries %}<tr><td>{{ lib(x) }}</td><td>{{ x.library_type or '—' }}</td>
