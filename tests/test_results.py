@@ -113,4 +113,4 @@ def test_menu_order(app, client):
     assert "Audit" not in nav and "Print queue" not in nav
     tools = re.search(r'<nav class="tools">(.*?)</nav>', page, re.S).group(1)
     assert re.findall(r">([A-Za-z ]+)</a>", tools) == ["Audit", "Print queue"] and tools.count("nav-sep") == 2
-    assert page.index('class="jump"') < page.index('class="tools"')
+    assert page.index('class="tools"') < page.index('class="jump"')        # left of the search box
