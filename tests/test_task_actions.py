@@ -21,7 +21,7 @@ def worker(app, monkeypatch):
 
 
 def _open(worker, kind="delivery_incomplete", subject=None, key=None, roles=("admins",)):
-    subject = subject or {"type": "delivery", "id": "d-0042"}
+    subject = subject or {"type": "delivery", "id": "dlv-000042"}
     r = worker.post("/api/tasks", json={"kind": kind, "subject": subject, "dedupe_key": key or f"{kind}:{subject['id']}",
                                         "assignee_roles": list(roles)}, headers=TOKEN)
     assert r.status_code == 201, r.get_json()
@@ -112,13 +112,13 @@ def test_task_actions_need_a_person_who_can_act(app, worker, client):
 
 
 def test_each_kind_links_to_where_it_is_fixed(app, worker, alice):
-    stale = _open(worker, "delivery_incomplete", {"type": "delivery", "id": "d-0042"})
+    stale = _open(worker, "delivery_incomplete", {"type": "delivery", "id": "dlv-000042"})
     q = alice.get("/queue/").get_data(as_text=True)
-    assert "/queue/#delivery-d-0042" in q and f'href="/tasks/{stale}"' in q and "Take it" in q
-    r = alice.get("/deliveries/d-0042")
-    assert r.status_code == 302 and r.headers["Location"].endswith("/queue/#delivery-d-0042")
+    assert "/queue/#delivery-dlv-000042" in q and f'href="/tasks/{stale}"' in q and "Take it" in q
+    r = alice.get("/deliveries/dlv-000042")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/queue/#delivery-dlv-000042")
     assert alice.get("/deliveries/nope").status_code == 404
-    assert alice.get("/tasks/t-999999").status_code == 404
+    assert alice.get("/tasks/tsk-999999").status_code == 404
     _open(worker, "duplicate_library_type", {"type": "participant", "id": "P101"}, key="duplicate_library_type:p101:ad-wes-tumor",
           roles=("confirmers",))
     assert 'href="/participants/P101"' in alice.get("/queue/").get_data(as_text=True)

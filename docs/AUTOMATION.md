@@ -42,17 +42,17 @@ fields and answer in JSON:
 | Route | Role | What it does |
 | --- | --- | --- |
 | `POST /submissions` | user, admin | Record tubes sent for sequencing (`facility`, optional `submission` code, `libraries: [{lims_number, library_type, reason?, facility_library_name?}]`). Creates each LIB record, issues its output ID for the sample sheet, records the hand-off; state `submitted`. A tube that does not suit the type needs a `reason` (an association-check bypass). |
-| `POST /deliveries/<d-id>/confirm` | user, admin | Confirm every library of a delivery: files plus a submitted `library_id`, or a LIMS number and library type for data that came without a submission (the LIMS then records the LIB and issues the output ID, with the same checks). Sets each file's v2.3 `canonical_name` (`<LIB sample ID>_<tag>_<output ID>...`), adds `data_file` rows. |
-| `POST /deliveries/<d-id>/close` | user, admin | Close a delivery without full verification (`reason`); the worker then promotes what is there. |
+| `POST /deliveries/<dlv-id>/confirm` | user, admin | Confirm every library of a delivery: files plus a submitted `library_id`, or a LIMS number and library type for data that came without a submission (the LIMS then records the LIB and issues the output ID, with the same checks). Sets each file's v2.3 `canonical_name` (`<LIB sample ID>_<tag>_<output ID>...`), adds `data_file` rows. |
+| `POST /deliveries/<dlv-id>/close` | user, admin | Close a delivery without full verification (`reason`); the worker then promotes what is there. |
 | `POST /libraries/<id>/withdraw` | user, admin | Undo an association (`reason`). Flags the runs that used it; the files stay in the bucket. |
 | `POST /libraries/<id>/bypass` | user, admin | Admit a blocked library past a failed QC status or same-person check (`gate`, `reason`). |
 | `POST /runs/launch` | user, admin | Start a workflow by hand for a participant (`workflow`, `participant`, `reason`, optional `library_ids`). |
-| `POST /runs/<r-id>/retry`, `/cancel` | user, admin | Next attempt of a failed run; ask the worker to cancel one. |
+| `POST /runs/<wrk-id>/retry`, `/cancel` | user, admin | Next attempt of a failed run; ask the worker to cancel one. |
 | `POST /automation/pause`, `/resume`, `/limits` | admin | Stop or restart automatic launches; override the run limit. |
-| `POST /tasks/<t-id>/close` | user, admin | Close a task that has been dealt with. |
+| `POST /tasks/<tsk-id>/close` | user, admin | Close a task that has been dealt with. |
 
 Every change writes an audit-log row naming the worker or the person. The one exception is run progress:
-`PATCH /api/runs/<r-id>` may carry `progress: {tasks_completed, tasks_total?, tasks_cached?, message?}`
+`PATCH /api/runs/<wrk-id>` may carry `progress: {tasks_completed, tasks_total?, tasks_cached?, message?}`
 (the runner's `run_status` detail) while the run is running or with its move to succeeded or failed.
 The LIMS keeps the latest one, stamps when it arrived and shows it on the analysis dashboard; a
 progress-only update writes no audit row, and the message never reaches Slack.

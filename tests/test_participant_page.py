@@ -9,7 +9,7 @@ from test_automation_api import TOKEN, confirmed, post_qc, tubes, worker  # noqa
 
 
 def _qc_done(app, worker, L):
-    """r-000001 QC'd both libraries: the WES passed (eligible), the RNA failed (blocked)."""
+    """wrk-000001 QC'd both libraries: the WES passed (eligible), the RNA failed (blocked)."""
     wes, rna = L["ad-wes-tumor"], L["ar-rna-tumor"]
     rid = _qc_run(worker, sorted([wes, rna]))
     for lid in (wes, rna):
@@ -20,7 +20,7 @@ def _qc_done(app, worker, L):
     post_qc(worker, nums[rna], rna, "fail", "PASS", run=rid)
     assert worker.patch(f"/api/libraries/{wes}", json={"state": "eligible", "reason_code": "qc_pass"}, headers=TOKEN).status_code == 200
     assert worker.patch(f"/api/libraries/{rna}", json={"state": "blocked", "reason_code": "qc_fail"}, headers=TOKEN).status_code == 200
-    worker.patch(f"/api/runs/{rid}", json={"state": "running", "batch_job_id": "igi-r-000001-1",
+    worker.patch(f"/api/runs/{rid}", json={"state": "running", "batch_job_id": "igi-wrk-000001-1",
                                           "started": "2099-01-01T00:00:00Z"}, headers=TOKEN)
     assert worker.patch(f"/api/runs/{rid}", json={"state": "succeeded", "ended": "2099-01-01T01:00:00Z"},
                         headers=TOKEN).status_code == 200
@@ -31,14 +31,15 @@ def test_rerun_qc_on_the_blocked_libraries(app, worker, client, tubes):
     L = confirmed(worker, client, tubes)                           # logs in bob, a writer
     wes, rna = _qc_done(app, worker, L)
     page = client.get("/participants/P101").get_data(as_text=True)
-    assert "Re-run QC on the ticked libraries" in page
-    assert f'value="{rna}" checked' in page and f'value="{wes}" aria-label' in page
+    assert "Re-run QC on the ticked rows" in page
+    assert f'value="{rna}" checked' in page and f'value="{wes}" data-name' in page
+    assert "<th>Data</th><th>Library</th>" in page and f"<code>lib-{wes:06d}</code>" in page and "L1<" not in page
 
     url = "/participants/P101/qc/rerun"
     assert client.post(url, json={}).status_code == 400                                  # a reason is required
     assert client.post(url, json={"reason_code": "R999"}).status_code == 400
     r = client.post(url, json={"reason": "x", "library_ids": [99999]})
-    assert r.status_code == 400 and "L99999 is not a library of P101" in r.get_json()["problems"]
+    assert r.status_code == 400 and "lib-099999 is not a library of P101" in r.get_json()["problems"]
     assert client.post(url, json={"reason": "x", "library_ids": "nonsense"}).status_code == 400
     assert client.post("/participants/P999/qc/rerun", json={"reason": "x"}).status_code == 404
 
@@ -62,7 +63,7 @@ def test_rerun_qc_on_the_blocked_libraries(app, worker, client, tubes):
 
     # it ends (cancelled); a person may also re-run a library that passed, by choosing it
     assert client.post(f"/runs/{run['run_id']}/cancel", json={}).status_code == 200
-    worker.patch(f"/api/runs/{run['run_id']}", json={"state": "running", "batch_job_id": "igi-r-000002-1",
+    worker.patch(f"/api/runs/{run['run_id']}", json={"state": "running", "batch_job_id": "igi-wrk-000002-1",
                                                       "started": "2099-01-01T02:00:00Z"}, headers=TOKEN)
     worker.patch(f"/api/runs/{run['run_id']}", json={"state": "failed", "ended": "2099-01-01T02:10:00Z",
                                                       "detail_code": "cancelled"}, headers=TOKEN)

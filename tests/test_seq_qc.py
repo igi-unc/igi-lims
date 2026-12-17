@@ -128,7 +128,7 @@ def test_quick_qc_libraries_and_checks(app, alice, monkeypatch):
         conn.commit()
     assert c.post(f"/api/samples/{dna}/qc", headers=WRITE, json={**body, "results": [
         {"library": f"L{lid}", "qc_status": "PASS", "checks": [{"check": "reads.coverage", "status": "PASS"}]}]}).status_code in (200, 201)
-    row = next(r for r in alice.get("/seq-qc/data.json").get_json()["rows"] if r["library"] == f"L{lid}")
+    row = next(r for r in alice.get("/seq-qc/data.json").get_json()["rows"] if r["library"] == f"lib-{lid:06d}")
     assert (row["assay"], row["platform"]) == ("WGS", "ONT")
 
 

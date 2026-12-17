@@ -189,11 +189,22 @@ def _as_dict(r, checks):
     return d
 
 
+def library_labels(conn):
+    """{'L14': 'SQ00014'}: automated QC files its results under library_name L<library id>; people read the output ID
+    (or lib-000014 while there is none)."""
+    from .automation import lib_name
+    return {f"L{l['id']}": lib_name(l) for l in conn.execute("SELECT id, output_id FROM library")}
+
+
 def results_for_tube(conn, sample_id):
     rows = conn.execute("SELECT q.*, f.uri, f.checksum_md5 FROM seq_qc q LEFT JOIN data_file f ON f.id = q.data_file_id "
                         "WHERE q.sample_id=? ORDER BY q.recorded_at DESC, q.id DESC", (sample_id,)).fetchall()
     checks = _checks_by_qc(conn, [r["id"] for r in rows])
-    return [_as_dict(r, checks) for r in rows]
+    labels = library_labels(conn)
+    out = [_as_dict(r, checks) for r in rows]
+    for d in out:
+        d["library_name"] = labels.get(d.get("library_name"), d.get("library_name"))
+    return out
 
 
 def chart_rows(conn):
@@ -208,7 +219,7 @@ def chart_rows(conn):
     # fixes assay and platform; otherwise take them from the tube's files when they agree
     from .automation import library_types
     types = library_types()
-    lib_ap = {}
+    lib_ap, labels = {}, library_labels(conn)
     for l in conn.execute("SELECT id, library_type FROM library WHERE library_type IS NOT NULL"):
         t = types.get(l["library_type"])
         if t:
@@ -232,7 +243,7 @@ def chart_rows(conn):
         newest[key] = len(out)
         out.append({"id": r["id"], "sample_id": r["sample_id"], "lims_number": format_serial(r["serial"]),
                     "participant": r["participant_id"], "cohort": r["cohort_code"], "material": r["material_code"],
-                    "assay": assay or "?", "platform": platform or "?", "library": r["library_name"] or "",
+                    "assay": assay or "?", "platform": platform or "?", "library": labels.get(r["library_name"], r["library_name"]) or "",
                     "file": (r["uri"] or "").rsplit("/", 1)[-1], "workflow": r["workflow_id"], "version": r["workflow_version"] or "",
                     "run": r["workflow_run_id"], "recorded_at": r["recorded_at"], "status": r["qc_status"],
                     "reason": r["status_reason"] or "", "metrics": m,

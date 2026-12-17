@@ -1,5 +1,5 @@
 {% extends "base.html" %}{% block title %}{{ r.run_id }} · IGI LIMS{% endblock %}{% block content %}
-<h1>Run <code>{{ r.run_id }}</code> <span class="pl st-{{ r.state }}">{{ r.state }}</span>
+<h1>Workflow run <code>{{ r.run_id }}</code> <span class="pl st-{{ r.state }}">{{ r.state }}</span>
   <a class="btn secondary" href="{{ url_for('analysis.overview') }}">Analysis</a></h1>
 
 <div class="card">
@@ -11,15 +11,15 @@
   {% if r.progress %}<div class="small">{{ r.progress.tasks_completed }}{% if r.progress.tasks_total %} of {{ r.progress.tasks_total }}{% endif %} tasks{% if r.progress.tasks_cached %} ({{ r.progress.tasks_cached }} reused){% endif %}{% if r.progress.message %} · {{ r.progress.message }}{% endif %}</div>{% endif %}</td></tr>
 <tr><th>Time</th><td class="small">created {{ (r.created_at or '')[:16]|replace('T', ' ') }} by {{ r.created_by }}{% if r.started %} · started {{ r.started[:16]|replace('T', ' ') }}{% endif %}{% if r.ended %} · ended {{ r.ended[:16]|replace('T', ' ') }}{% endif %}{% if r.elapsed %} · {{ r.elapsed }}{% endif %}</td></tr>
 {% if r.bypass_ids %}<tr><th>Bypasses</th><td>{{ r.bypass_ids|join(', ') }}</td></tr>{% endif %}
-<tr><th>Logs</th><td>{% if r.logs_url %}<a href="{{ r.logs_url }}" target="_blank" rel="noopener">RAFT and Nextflow logs</a> <span class="muted small">(saved every 10 minutes while the run runs)</span>{% else %}<span class="muted">none until the run starts</span>{% endif %}</td></tr>
+<tr><th>Logs</th><td>{% if r.logs_url %}<a href="{{ r.logs_url }}" target="_blank" rel="noopener">RAFT and Nextflow logs</a> <span class="muted small">(saved every 10 minutes while it runs)</span>{% else %}<span class="muted">none until it starts</span>{% endif %}</td></tr>
 <tr><th>Files</th><td>{% if r.results_url %}<a href="{{ r.results_url }}" target="_blank" rel="noopener">results</a>{% endif %}{% if r.workflows_url %} · <a href="{{ r.workflows_url }}" target="_blank" rel="noopener">workflow folder</a> <span class="muted small">(engine work folders{% if r.retention_days %}, kept {{ r.retention_days }} days{% endif %})</span>{% endif %}{% if r.batch_job_id %} · <span class="muted small">Batch job <code>{{ r.batch_job_id }}</code></span>{% endif %}</td></tr>
 {% if g.user.role in ('admin', 'user') and (r.cancellable or r.retryable or r.cancel_requested) %}<tr><th>Actions</th><td id="run-actions">
-  {%- if r.cancellable %}<details><summary class="small">Cancel the run…</summary>
+  {%- if r.cancellable %}<details><summary class="small">Cancel the workflow run…</summary>
   <form class="run-act" data-url="{{ url_for('automation.cancel_run', rid=r.run_id) }}" data-confirm="Cancel run {{ r.run_id }}? The worker stops its Batch job within a few minutes; a retry then resumes from the tasks already done.">
-    <input name="reason" placeholder="reason (optional)" size="40"> <button type="submit" class="small">Cancel run</button></form></details>
-  {%- elif r.cancel_requested and r.state in ('queued', 'running') %}<span class="muted small">cancel requested; the worker stops the run within a few minutes</span>{% endif %}
+    <input name="reason" placeholder="reason (optional)" size="40"> <button type="submit" class="small">Cancel workflow run</button></form></details>
+  {%- elif r.cancel_requested and r.state in ('queued', 'running') %}<span class="muted small">cancel requested; the worker stops it within a few minutes</span>{% endif %}
   {%- if r.retryable %}<form class="run-act" data-url="{{ url_for('automation.retry_run', rid=r.run_id) }}" data-confirm="Retry run {{ r.run_id }}, resuming it? The new attempt runs in this run's project and reuses the tasks it finished; changed workflow code reruns what it touches.">
-    <button type="submit" class="small">Retry (same run)</button> <span class="muted small">resumes: finished tasks are reused</span></form>
+    <button type="submit" class="small">Retry (same workflow run)</button> <span class="muted small">resumes: finished tasks are reused</span></form>
   <form class="run-act" data-url="{{ url_for('automation.retry_run', rid=r.run_id) }}" data-fresh="1" data-confirm="Retry run {{ r.run_id }} from scratch? The new attempt gets its own project and reruns every task.">
     <button type="submit" class="small">Retry (from scratch)</button> <span class="muted small">its own project; every task runs again</span></form>{% endif %}
   <div class="flash error" id="run-act-error" hidden></div>
@@ -114,7 +114,7 @@
 <div class="card" id="manifest">
 <h2>Manifest</h2>
 {% if r.manifest_rows %}
-<p class="muted small">The rows this run gave the workflow engine, one per library. A participant's HLA alleles go in Alleles; changes reach the next run, not this one.</p>
+<p class="muted small">The rows this workflow run gave the workflow engine, one per library. A participant's HLA alleles go in Alleles; changes reach the next run, not this one.</p>
 <div class="scroll-x"><table class="compact mono-cells">
 <thead><tr>{% for h in r.manifest_header %}<th>{{ h }}</th>{% endfor %}</tr></thead>
 <tbody>{% for row in r.manifest_rows %}<tr>{% for c in row %}<td>{{ c }}</td>{% endfor %}</tr>{% endfor %}</tbody>

@@ -50,9 +50,9 @@ RUN_PHASES = ("engine", "summarizing")       # contract RunPhase: the workflow's
 RUN_MOVES = {("queued", "running"), ("running", "succeeded"), ("running", "failed"), ("queued", "failed")}
 
 RE = {
-    "delivery_id": re.compile(r"d-[0-9]{4,}"), "run_id": re.compile(r"r-[0-9]{6,}"),
-    "task_id": re.compile(r"t-[0-9]{6,}"), "bypass_id": re.compile(r"b-[0-9]{6,}"),
-    "notification_id": re.compile(r"n-[0-9]{6,}"), "participant": re.compile(r"P[0-9]{3}"),
+    "delivery_id": re.compile(r"dlv-[0-9]{6,}"), "run_id": re.compile(r"wrk-[0-9]{6,}"),
+    "task_id": re.compile(r"tsk-[0-9]{6,}"), "bypass_id": re.compile(r"byp-[0-9]{6,}"),
+    "notification_id": re.compile(r"png-[0-9]{6,}"), "participant": re.compile(r"P[0-9]{3}"),
     "lims_number": re.compile(r"[0-9]{6}"), "output_id": re.compile(r"(SQ|MS)[0-9]{5}"),
     "vendor_code": re.compile(r"[A-Z][A-Z0-9-]{1,15}"), "workflow": re.compile(r"[a-z][a-z0-9_-]{1,31}"),
     "version": re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}"), "md5": re.compile(r"[0-9a-f]{32}"),
@@ -141,18 +141,41 @@ def _ts(value, field, problems):
     return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# What people see for each kind of record. The one-letter kinds are what the code calls them; before 2026-12-16 they
+# were also the prefixes (d-0001, r-000010, ...), which parse() still accepts for old links and the audit log.
+PREFIX = {"d": "dlv", "t": "tsk", "b": "byp", "n": "png", "r": "wrk", "lib": "lib"}
+NAMES = {"d": "delivery", "t": "task", "b": "bypass", "n": "ping", "r": "workflow run", "lib": "library"}
+
+
 def fmt(kind, n):
+    """42 -> 'dlv-000042' (delivery), 'tsk-' task, 'byp-' bypass, 'png-' ping, 'wrk-' workflow run, 'lib-' library."""
     if n is None:
         return None
-    return {"d": f"d-{int(n):04d}"}.get(kind) or f"{kind}-{int(n):06d}"
+    return f"{PREFIX[kind]}-{int(n):06d}"
 
 
 def parse(kind, text):
-    """'d-0042' -> 42. NotFound for anything else, so a malformed id reads as a missing object."""
-    m = re.fullmatch(kind + r"-([0-9]+)", str(text or ""))
+    """'dlv-000042' (or the older 'd-0042') -> 42. NotFound for anything else, so a malformed id reads as a missing
+    object."""
+    m = re.fullmatch(f"(?:{PREFIX[kind]}|{kind})" + r"-([0-9]+)", str(text or ""))
     if not m:
-        raise NotFound(f"no such {kind} id")
+        raise NotFound(f"no such {NAMES[kind]} id")
     return int(m.group(1))
+
+
+def _names(conn, ids):
+    """lib_name for library ids, in the order given."""
+    ids = list(ids)
+    if not ids:
+        return []
+    rows = {r["id"]: lib_name(r) for r in conn.execute(
+        "SELECT id, output_id FROM library WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)}
+    return [rows.get(i) or fmt("lib", i) for i in ids]
+
+
+def lib_name(lib):
+    """What a person calls a library's sequencing data: its output ID (SQ00014), or lib-000014 while it has none."""
+    return lib["output_id"] or fmt("lib", lib["id"])
 
 
 def _is(kind, value):
@@ -622,7 +645,7 @@ def _move_library(conn, lib, state, actor, reason=None, extra_after=None):
     if "eligible" in (lib["state"], state):
         touch_eligible_set(conn, _participant_of(conn, lib["sample_id"]))
     if state in ("blocked", "withdrawn"):
-        runs = _flag_runs(conn, lib["id"], actor, f"library L{lib['id']} {state}", skip_qc=state == "blocked")
+        runs = _flag_runs(conn, lib["id"], actor, f"{lib_name(lib)} {state}", skip_qc=state == "blocked")
         if runs:
             kind = "library_blocked" if state == "blocked" else "library_withdrawn"
             open_task(conn, {"kind": kind, "subject": {"type": "library", "id": lib["id"]},
@@ -638,7 +661,7 @@ def set_library_state(conn, library_id, body):
     if state not in LIBRARY_STATES:
         problems.append("state must be a library state")
     if body.get("run_id") is not None and not _is("run_id", body.get("run_id")):
-        problems.append("run_id must look like r-000183")
+        problems.append("run_id must look like wrk-000183")
     if body.get("reason_code") is not None and body.get("reason_code") not in REASON_CODES:
         problems.append("reason_code must be one of " + ", ".join(REASON_CODES))
     if problems:
@@ -1412,7 +1435,7 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
             else:
                 kept.add(row["id"])
         reason = (lib.get("reason") or "").strip()
-        elsewhere = {f"L{files[p]['library_id']} ({exact[files[p]['library_id']]['output_id']})" for p in fl
+        elsewhere = {f"{exact[files[p]['library_id']]['output_id'] or fmt('lib', files[p]['library_id'])}" for p in fl
                      if p in files and files[p]["library_id"] in exact and (row is None or files[p]["library_id"] != row["id"])}
         if row is not None and row["submitted_at"]:            # a submitted library: fixed tube, type and output ID
             problems += [f"{q}: {x}" for x in _matches_submitted(conn, row, ln, ltype)]
@@ -1511,7 +1534,7 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
             cur = conn.execute("INSERT INTO data_file(sample_id, uri, assay_code, platform_code, checksum_md5, notes, "
                                "library_id, recorded_by) VALUES (?,?,?,?,?,?,?,?)",
                                (lib_sid, f["data_uri"], assay, platform, f["computed_md5"] or f["vendor_md5"],
-                                f"Delivery {fmt('d', d['id'])}, library L{lid} ({oid}), {lt['code']}"
+                                f"Delivery {fmt('d', d['id'])}, {oid} (library {fmt('lib', lid)}), {lt['code']}"
                                 + ("" if f["computed_md5"] else " (checksum from the vendor; not verified)"), lid, user))
             _audit(conn, "data_file", cur.lastrowid, "insert", user,
                    after={"library_id": lid, "delivery": fmt("d", d["id"]), "md5": f["computed_md5"]})
@@ -1561,7 +1584,7 @@ def withdraw_library(conn, library_id, user, reason):
     stamp = now()
     for f in conn.execute("SELECT id FROM data_file WHERE library_id=? AND deleted_at IS NULL", (lib["id"],)).fetchall():
         conn.execute("UPDATE data_file SET deleted_at=? WHERE id=?", (stamp, f["id"]))
-        _audit(conn, "data_file", f["id"], "delete", user, reason=f"library L{lib['id']} withdrawn: {reason}")
+        _audit(conn, "data_file", f["id"], "delete", user, reason=f"{lib_name(lib)} withdrawn: {reason}")
     return library_dict(conn, _library_row(conn, lib["id"]))
 
 
@@ -1582,7 +1605,7 @@ def _undo_association(conn, d, actor):
         if r["library_id"] not in lib_ids] if run_ids else []
     if others:
         raise Conflict("runs of this delivery also used libraries from other deliveries: "
-                       + ", ".join(f"L{x}" for x in sorted(others)))
+                       + ", ".join(_names(conn, sorted(others))))
     counts = {"runs": len(run_ids), "qc_results": 0, "data_files": 0, "tasks": 0, "files": 0,
               "libraries_reset": 0, "libraries_deleted": 0}
 
@@ -1646,7 +1669,7 @@ def reset_delivery(conn, delivery_id, actor, reason):
     drop_tasks("delivery", [did])
     conn.execute("DELETE FROM delivery WHERE id=?", (d["id"],))
     _audit(conn, "delivery", did, "delete", actor, reason=f"test data reset: {reason}",
-           before={"folder": d["folder"], "vendor": d["vendor_code"], "libraries": [f"L{x['id']}" for x in libs],
+           before={"folder": d["folder"], "vendor": d["vendor_code"], "libraries": [lib_name(x) for x in libs],
                    "runs": [fmt("r", r) for r in run_ids]}, after=counts)
     return {"delivery_id": did, **counts}
 
@@ -1664,7 +1687,7 @@ def reopen_delivery(conn, delivery_id, actor, reason):
         raise Conflict("only a confirmed delivery can be reopened")
     made = [x["id"] for x in conn.execute("SELECT id FROM library WHERE delivery_id=? AND submitted_at IS NULL", (d["id"],))]
     if made:
-        raise Conflict("the confirmation created libraries " + ", ".join(f"L{x}" for x in made)
+        raise Conflict("the confirmation created libraries " + ", ".join(_names(conn, made))
                        + "; reopening would leave their LIB records behind")
     libs, run_ids, counts = _undo_association(conn, d, actor)
     counts.pop("_drop_tasks")
@@ -1673,7 +1696,7 @@ def reopen_delivery(conn, delivery_id, actor, reason):
     _release_libraries(conn, libs, counts)
     conn.execute("UPDATE delivery SET state='receiving', confirmed_by=NULL, confirmed_at=NULL WHERE id=?", (d["id"],))
     _audit(conn, "delivery", did, "reopen", actor, reason=reason, before={"state": "associated",
-           "libraries": [f"L{x['id']}" for x in libs], "runs": [fmt("r", r) for r in run_ids]}, after=counts)
+           "libraries": [lib_name(x) for x in libs], "runs": [fmt("r", r) for r in run_ids]}, after=counts)
     return {"delivery_id": did, **counts}
 
 
@@ -1769,7 +1792,7 @@ def launch_run(conn, user, participant, workflow, reason=None, library_ids=None,
         chosen = [l for l in libs if l["id"] in set(library_ids)]
         missing = set(library_ids) - {l["id"] for l in chosen}
         if missing:
-            raise Invalid("not usable for this workflow: " + ", ".join(f"L{x}" for x in sorted(missing)))
+            raise Invalid("not usable for this workflow: " + ", ".join(_names(conn, sorted(missing))))
         libs = chosen
     libs = _required_only(wfs[workflow], libs, library_ids)
     if not libs:
@@ -1779,7 +1802,7 @@ def launch_run(conn, user, participant, workflow, reason=None, library_ids=None,
         by_type.setdefault(l["library_type"], []).append(l["id"])
     dups = {t: ids for t, ids in by_type.items() if len(ids) > 1}
     if dups:
-        raise Invalid("choose one library per type: " + "; ".join(f"{t}: " + ", ".join(f"L{i}" for i in ids)
+        raise Invalid("choose one library per type: " + "; ".join(f"{t}: " + ", ".join(_names(conn, ids))
                                                                    for t, ids in sorted(dups.items())))
     ids = [l["id"] for l in libs]
     wf = wfs[workflow]
@@ -1815,7 +1838,7 @@ def _required_only(wf, libs, library_ids=None):
         return libs
     allowed = {t for g in groups for t in g["any_of"]}
     if library_ids:
-        bad = [f"L{l['id']} is {l['library_type']}" for l in libs if l["library_type"] not in allowed]
+        bad = [f"{lib_name(l)} is {l['library_type']}" for l in libs if l["library_type"] not in allowed]
         if bad:
             raise Invalid(["this workflow does not take " + ", ".join(bad)])
     libs = [l for l in libs if l["library_type"] in allowed]
@@ -1845,10 +1868,11 @@ def launchable(conn, participant):
             dups = {t: ids for t, ids in types.items() if len(ids) > 1}
             if dups:
                 raise Invalid(["choose one library per type: " + "; ".join(
-                    f"{t}: " + ", ".join(f"L{i}" for i in ids) for t, ids in sorted(dups.items()))])
+                    f"{t}: " + ", ".join(_names(conn, ids)) for t, ids in sorted(dups.items()))])
             if not chosen:
                 raise Invalid(["no eligible libraries"])
-            item["libraries"] = [{"library_id": l["id"], "library_type": l["library_type"]} for l in chosen]
+            item["libraries"] = [{"library_id": l["id"], "library_type": l["library_type"], "output_id": l["output_id"]}
+                                 for l in chosen]
             item["unmet"] = _unmet(wf, chosen)
         except Invalid as e:
             item.update(ready=False, why="; ".join(e.problems))
@@ -1889,8 +1913,8 @@ def rerun_qc(conn, user, participant, reason=None, library_ids=None, reason_code
         wanted = set(library_ids)
         chosen = [l for l in libs if l["id"] in wanted]
         bad = sorted(wanted - {l["id"] for l in chosen})
-        problems = [f"L{x} is not a library of {participant}" for x in bad]
-        problems += [f"L{l['id']} is {l['state']}" for l in chosen if l["state"] not in RERUN_QC_STATES]
+        problems = [f"{fmt('lib', x)} is not a library of {participant}" for x in bad]
+        problems += [f"{lib_name(l)} is {l['state']}" for l in chosen if l["state"] not in RERUN_QC_STATES]
         if problems:
             raise Invalid(problems)
         chosen += [l for l in libs if l["state"] == "confirmed" and l["id"] not in wanted]
@@ -1922,8 +1946,8 @@ def retry_run(conn, run_id, user, fresh=False):
     if newest != r["attempt"]:
         raise Conflict("a later attempt of this run exists")
     ids = [x["library_id"] for x in conn.execute("SELECT library_id FROM workflow_run_input WHERE run_id=?", (r["id"],))]
-    bad = [f"L{x['id']} is {x['state']}" for x in conn.execute(
-        "SELECT id, state FROM library WHERE id IN (%s)" % ",".join("?" * len(ids)), ids) if x["state"] in ("withdrawn", "blocked")]
+    bad = [f"{lib_name(x)} is {x['state']}" for x in conn.execute(
+        "SELECT id, output_id, state FROM library WHERE id IN (%s)" % ",".join("?" * len(ids)), ids) if x["state"] in ("withdrawn", "blocked")]
     if bad:
         raise Conflict("an input can no longer be used: " + ", ".join(bad))
     rid = _insert_run(conn, user, r["workflow"], r["version"], r["runner"], r["participant_id"], ids, r["idempotency_key"],

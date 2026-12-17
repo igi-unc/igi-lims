@@ -282,6 +282,31 @@ def _add_columns(conn):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
+# Record IDs before 2026-12-16 (d-0001, r-000010, t-, b-, n-) -> dlv-000001, wrk-000010, tsk-, byp-, png-. The
+# audit log keeps the IDs as they were written; everything else that stores one is rewritten once.
+_OLD_ID = re.compile(r"(?<![A-Za-z0-9-])([dtbnr])-([0-9]{4,})(?![0-9])")
+_NEW_PREFIX = {"d": "dlv", "t": "tsk", "b": "byp", "n": "png", "r": "wrk"}
+_ID_COLUMNS = (("seq_qc", "id", "workflow_run_id"), ("task", "id", "subject_id"), ("task", "id", "dedupe_key"),
+               ("bypass", "id", "subject_id"), ("notification", "id", "dedupe_key"), ("notification", "id", "thread_key"),
+               ("workflow_run", "id", "bypass_ids_json"))
+
+
+def new_ids(text):
+    return _OLD_ID.sub(lambda m: f"{_NEW_PREFIX[m.group(1)]}-{int(m.group(2)):06d}", text) if text else text
+
+
+def _rename_ids(conn):
+    for table, key, col in _ID_COLUMNS:
+        if not _table_exists(conn, table) or not _has_column(conn, table, col):
+            continue
+        rows = conn.execute(f"SELECT {key}, {col} FROM {table} WHERE {col} LIKE '_-%' OR {col} LIKE '%:_-%' "
+                            f"OR {col} LIKE '%\"_-%'").fetchall()
+        for r in rows:
+            new = new_ids(r[col])
+            if new != r[col]:
+                conn.execute(f"UPDATE {table} SET {col}=? WHERE {key}=?", (new, r[key]))
+
+
 def _rebuild_first_library_table(conn):
     """The first automation release (WP2 2/3) had a library table without submissions. It never held data in any
     deployment, so while it and the run inputs are empty, drop them and let schema.sql create the new ones."""
@@ -353,6 +378,7 @@ def init_db(conn=None):
     automation.seed(conn)
     _number_unnumbered_samples(conn)
     seed_attributes.seed(conn)
+    _rename_ids(conn)
     if is_postgres(conn):
         _lock_down_postgres(conn)
     conn.commit()
@@ -482,7 +508,7 @@ def demo_reset_command(stage):
 @click.option("--reason", required=True, help="Why the delivery is taken out (recorded in the audit log)")
 @click.option("--user", "username", default="admin-cli", show_default=True, help="Name recorded as the actor")
 def reset_delivery_command(delivery_id, reason, username):
-    """Test environments only: take a delivery (e.g. d-0001) back out of the database, as if it never arrived. Refused
+    """Test environments only: take a delivery (e.g. dlv-000001) back out of the database, as if it never arrived. Refused
     unless LIMS_ALLOW_DATA_RESET=1 is set for this command. Bucket objects are not touched."""
     if os.environ.get("LIMS_ALLOW_DATA_RESET") != "1":
         raise click.ClickException("refused: set LIMS_ALLOW_DATA_RESET=1 for this command (test environments only)")

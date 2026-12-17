@@ -146,7 +146,7 @@
 {% endif %}
 
 <h2>Data files</h2>
-<table class="compact"><thead><tr><th>URI</th><th>Assay · platform</th><th>Run</th><th>Pipeline</th><th></th></tr></thead><tbody>
+<table class="compact"><thead><tr><th>URI</th><th>Assay · platform</th><th>Sequencing run</th><th>Pipeline</th><th></th></tr></thead><tbody>
 {% for f in files %}<tr><td><code class="wrap">{{ f.uri }}</code>{% if f.checksum_md5 %}<br><span class="muted">md5 {{ f.checksum_md5 }}</span>{% endif %}{% if f.registry_id %}<br><span class="muted">registry ({{ f.registry_instance or '' }}): <code>{{ f.registry_id }}</code></span>{% endif %}</td><td>{{ f.assay_code or '' }}{% if f.platform_code %} · {{ f.platform_code }}{% endif %}</td><td>{{ f.run_id or '' }}</td><td>{{ f.pipeline or '' }} {{ f.pipeline_version or '' }}</td>
 <td>{% if g.user.role != 'viewer' %}<form class="inline" method="post" action="{{ url_for('samples.delete_file', sample_id=s.sample_id, file_id=f.id) }}" onsubmit="return confirm('Remove this file record?')"><button class="small secondary">remove</button></form>{% endif %}</td></tr>
 {% else %}<tr><td colspan="5" class="muted">No files linked.</td></tr>{% endfor %}
@@ -158,7 +158,7 @@
   <label><span class="lbl">Platform</span><select name="platform_code" required><option value="">—</option>{% for a in platforms %}<option value="{{ a.code }}" data-label="{{ platform_labels.get(a.code, a.code) }}">{{ a.code }} – {{ a.meaning }}</option>{% endfor %}</select></label>
   <p class="wide muted">Suggested file name: <code id="file-stem" data-stem="{{ file_stem }}">{{ file_stem }}_…</code></p>
   <label class="wide"><span class="lbl">URI (the file name must start with <code>{{ s.sample_id }}_</code>)</span><input type="text" name="uri" required placeholder="gs://bucket/path/{{ file_stem }}_….bam"></label>
-  <label><span class="lbl">Run ID</span><input type="text" name="run_id"></label>
+  <label><span class="lbl">Sequencing run ID</span><input type="text" name="run_id"></label>
   <label><span class="lbl">MD5</span><input type="text" name="checksum_md5"></label>
   <label><span class="lbl">Pipeline</span><input type="text" name="pipeline"></label>
   <label><span class="lbl">Version</span><input type="text" name="pipeline_version"></label>

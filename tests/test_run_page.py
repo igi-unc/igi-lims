@@ -74,7 +74,7 @@ def test_run_page_shows_the_manifest(app, worker, client, tubes):
     assert f"storage/browser/example-igi-results/P101/qc/{rid}/_run/logs/" in page
     assert f'href="/analysis/runs/{rid}"' in client.get("/analysis/").get_data(as_text=True)
     assert f'href="/analysis/runs/{rid}"' in client.get("/participants/P101").get_data(as_text=True)
-    assert client.get("/analysis/runs/r-999999").status_code == 404
+    assert client.get("/analysis/runs/wrk-999999").status_code == 404
     assert client.get("/analysis/runs/nonsense").status_code == 404
 
 
@@ -103,10 +103,10 @@ def test_reset_delivery_takes_test_data_back_out(app, worker, client, tubes, mon
     def run_cli(args):
         with app.app_context():
             return cli.invoke(args=args)
-    out = run_cli(["reset-delivery", "d-0001", "--reason", "replace the 2M test reads"])
+    out = run_cli(["reset-delivery", "dlv-000001", "--reason", "replace the 2M test reads"])
     assert out.exit_code != 0 and "LIMS_ALLOW_DATA_RESET" in out.output
     monkeypatch.setenv("LIMS_ALLOW_DATA_RESET", "1")
-    out = run_cli(["reset-delivery", "d-0001", "--reason", "replace the 2M test reads"])
+    out = run_cli(["reset-delivery", "dlv-000001", "--reason", "replace the 2M test reads"])
     assert out.exit_code == 0, out.output
     import json as _json
     got = _json.loads(out.output.strip().splitlines()[-1])
@@ -120,11 +120,11 @@ def test_reset_delivery_takes_test_data_back_out(app, worker, client, tubes, mon
             assert db.execute(f"SELECT count(*) FROM {t}").fetchone()[0] == 0, t
         assert db.execute("SELECT count(*) FROM data_file WHERE library_id IS NOT NULL").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM task WHERE subject_type IN ('library','run','delivery')").fetchone()[0] == 0
-        a = db.execute("SELECT * FROM audit_log WHERE table_name='delivery' AND record_id='d-0001' AND action='delete'").fetchone()
+        a = db.execute("SELECT * FROM audit_log WHERE table_name='delivery' AND record_id='dlv-000001' AND action='delete'").fetchone()
         assert a is not None and "replace the 2M test reads" in a["reason"]
         assert db.execute("SELECT count(*) FROM audit_log WHERE table_name='workflow_run'").fetchone()[0] > 0   # kept
-    assert worker.get("/api/deliveries/d-0001", headers=TOKEN).status_code == 404
-    assert run_cli(["reset-delivery", "d-0001", "--reason", "again"]).exit_code != 0
+    assert worker.get("/api/deliveries/dlv-000001", headers=TOKEN).status_code == 404
+    assert run_cli(["reset-delivery", "dlv-000001", "--reason", "again"]).exit_code != 0
 
 
 def test_reopen_delivery_undoes_a_wrong_confirmation(app, worker, client, tubes, monkeypatch):
@@ -136,7 +136,7 @@ def test_reopen_delivery_undoes_a_wrong_confirmation(app, worker, client, tubes,
         with app.app_context():
             return cli.invoke(args=args)
     monkeypatch.setenv("LIMS_ALLOW_DATA_RESET", "1")
-    out = run_cli(["reopen-delivery", "d-0001", "--reason", "files under the wrong library"])
+    out = run_cli(["reopen-delivery", "dlv-000001", "--reason", "files under the wrong library"])
     assert out.exit_code != 0 and "created libraries" in out.output      # their LIB records would be left behind
     with app.app_context():                     # both submitted, as the synthetic P105 libraries are
         db = get_db()
@@ -145,22 +145,22 @@ def test_reopen_delivery_undoes_a_wrong_confirmation(app, worker, client, tubes,
         db.commit()
     rid = _qc_run(worker, sorted([wes, rna]))
     worker.patch(f"/api/runs/{rid}", json={"state": "running", "started": "2026-12-11T12:00:00Z"}, headers=TOKEN)
-    out = run_cli(["reopen-delivery", "d-0001", "--reason", "files under the wrong library"])
+    out = run_cli(["reopen-delivery", "dlv-000001", "--reason", "files under the wrong library"])
     assert out.exit_code == 0, out.output
     import json as _json
     got = _json.loads(out.output.strip().splitlines()[-1])
     assert got["runs"] == 1 and got["libraries_reset"] == 2 and got["data_files"] == 4
-    d = worker.get("/api/deliveries/d-0001", headers=TOKEN).get_json()
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
     assert d["state"] == "receiving" and all(f["state"] == "promoted" and f["library_id"] is None for f in d["files"])
     with app.app_context():
         db = get_db()
         assert {r["state"] for r in db.execute("SELECT state FROM library WHERE id IN (?,?)", (wes, rna))} == {"submitted"}
         assert db.execute("SELECT count(*) FROM workflow_run").fetchone()[0] == 0
-        a = db.execute("SELECT * FROM audit_log WHERE record_id='d-0001' AND action='reopen'").fetchone()
+        a = db.execute("SELECT * FROM audit_log WHERE record_id='dlv-000001' AND action='reopen'").fetchone()
         assert a is not None and a["reason"] == "files under the wrong library"
     # the worker's next pass proposes again; then the delivery can be confirmed again
-    assert worker.patch("/api/deliveries/d-0001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
-    assert run_cli(["reopen-delivery", "d-0001", "--reason", "again"]).exit_code != 0   # not confirmed now
+    assert worker.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
+    assert run_cli(["reopen-delivery", "dlv-000001", "--reason", "again"]).exit_code != 0   # not confirmed now
 
 
 def test_run_page_shows_the_live_output(app, worker, client, tubes, tmp_path):
@@ -185,7 +185,7 @@ def test_run_page_shows_the_live_output(app, worker, client, tubes, tmp_path):
         assert d["live"] == live
         login(client, "vic")                                       # viewers may watch
         assert client.get(f"/analysis/runs/{rid}/live.json").get_json()["live"]["console_lines"] == 2
-        assert client.get("/analysis/runs/r-999999/live.json").status_code == 404
+        assert client.get("/analysis/runs/wrk-999999/live.json").status_code == 404
         assert app.test_client().get(f"/analysis/runs/{rid}/live.json").status_code in (302, 401)
     finally:
         app.config["RUN_FILES"] = None
@@ -195,21 +195,21 @@ def test_run_page_cancels_and_retries(app, worker, client, tubes):
     L = confirmed(worker, client, tubes)                           # logs in a writer
     rid = _qc_run(worker, sorted(L.values()))
     page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
-    assert "Cancel run" in page and "Retry (same run)" not in page
+    assert "Cancel workflow run" in page and "Retry (same workflow run)" not in page
     assert client.post(f"/runs/{rid}/cancel", json={"reason": "new quick-qc commit"}).status_code == 200
     page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
-    assert "cancel requested" in page and "Cancel run" not in page
+    assert "cancel requested" in page and "Cancel workflow run" not in page
     assert worker.patch(f"/api/runs/{rid}", json={"state": "running", "batch_job_id": "igi-x-1"},
                         headers=TOKEN).status_code == 200
     assert worker.patch(f"/api/runs/{rid}", json={"state": "cancelled"}, headers=TOKEN).status_code == 200
     page = client.get(f"/analysis/runs/{rid}").get_data(as_text=True)
-    assert "Retry (same run)" in page and "Cancel run" not in page
+    assert "Retry (same workflow run)" in page and "Cancel workflow run" not in page
     r = client.post(f"/runs/{rid}/retry", json={})
     assert r.status_code in (200, 201)
     nxt = r.get_json()["run_id"]
     assert nxt != rid
-    assert "Retry (same run)" not in client.get(f"/analysis/runs/{rid}").get_data(as_text=True)   # a later attempt exists
-    assert "Cancel run" in client.get(f"/analysis/runs/{nxt}").get_data(as_text=True)
+    assert "Retry (same workflow run)" not in client.get(f"/analysis/runs/{rid}").get_data(as_text=True)   # a later attempt exists
+    assert "Cancel workflow run" in client.get(f"/analysis/runs/{nxt}").get_data(as_text=True)
     assert r.get_json()["fresh"] is False
     # cancel the retry too, then retry it from scratch
     assert client.post(f"/runs/{nxt}/cancel", json={}).status_code == 200
