@@ -301,6 +301,12 @@ def task_view(conn, t, now, types):
     elif subj["type"] == "participant":
         pid = str(subj["id"])
         t["go"].append(_go(pid, "participants.detail", participant_id=pid))
+        if kind == "hla_alleles_needed":
+            from . import groups as G
+            t["go"].append(_go("Record HLA alleles", "participants.detail", anchor="#hla", participant_id=pid))
+            wfs = A.workflow_config()["workflows"]
+            t["action"] = {"type": "hla", "participant": pid,
+                           "workflows": [n for n, w in wfs.items() if w.get("hla_typing") and G.needs_hla(conn, pid, n, w)]}
         if kind == "duplicate_library_type":
             code = t["dedupe_key"].rsplit(":", 1)[-1]
             libs = [_lib_chip(r["id"], r["output_id"], r["library_type"], r["state"], r["serial"], types) for r in conn.execute(
@@ -438,6 +444,7 @@ def queue(conn, now=None):
     return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
             "arriving": arriving,
             "blocked": blocked, "tasks": tasks, "snoozed": snoozed, "owners": A.task_owners(conn),
+            "run_reasons": [r["meaning"] for r in A.run_reasons(conn)],
             "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}
 
 

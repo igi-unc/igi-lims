@@ -3,7 +3,7 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 
 from ..auth import login_required, writer_required
 from ..db import get_db
-from .. import ids, audit, hla, samples as svc, automation as A
+from .. import ids, audit, hla, samples as svc, automation as A, groups as G
 from .helpers import codes, code_meaning_map
 
 bp = Blueprint("participants", __name__, url_prefix="/participants")
@@ -101,11 +101,14 @@ def detail(participant_id):
     qc_active = conn.execute("SELECT 1 FROM workflow_run WHERE participant_id=? AND state IN ('queued','running') AND "
                              "workflow IN (%s)" % ",".join("?" * len(A.qc_workflows()) or "''"),
                              (participant_id, *A.qc_workflows())).fetchone() is not None
+    launchable = A.launchable(conn, participant_id)     # brings the default analysis groups up to date
+    groups = G.groups(conn, participant_id)
+    conn.commit()
     return render_template("participants/detail.html", p=p, collections=collections, meanings=code_meaning_map(),
                            labels={c["collection_id"]: svc.collection_label(c) for c in collections},
                            hla_alleles=hla.as_list(p["hla_alleles"]), hla_ii=hla.as_list(p["hla_class_ii_alleles"]),
                            runs=runs, libraries=libraries, qc_active=qc_active, rerun_states=A.RERUN_QC_STATES,
-                           launchable=A.launchable(conn, participant_id), run_reasons=A.run_reasons(conn),
+                           launchable=launchable, groups=groups, run_reasons=A.run_reasons(conn),
                            sexes=SEXES)
 
 
@@ -185,6 +188,7 @@ def set_hla(participant_id):
                      "hla_source=:hla_source WHERE participant_id=:pid",
                      {**new, "pid": participant_id})
         audit.log(conn, "participant", participant_id, "update", before=old, after=new)
+        A.close_hla_task(conn, g.user["username"], participant_id)
         conn.commit()
         for n in notes:
             flash(n, "ok")

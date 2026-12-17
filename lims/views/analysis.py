@@ -13,7 +13,11 @@ bp = Blueprint("analysis", __name__, url_prefix="/analysis")
 @bp.route("/")
 @login_required
 def overview():
-    return render_template("analysis/dashboard.html", d=dashboard.build(get_db()))
+    from .. import groups as G
+    conn = get_db()
+    ready = [p for p in G.plans(conn) if not set(p["waiting"]) & {"in_flight", "already_run"}]
+    conn.commit()                                   # plans bring the default analysis groups up to date
+    return render_template("analysis/dashboard.html", d=dashboard.build(conn), ready=ready)
 
 
 @bp.route("/data.json")
