@@ -158,9 +158,17 @@ def run_page(conn, rid, now=None):
                  "retention_days": (A.workflow_config().get("limits") or {}).get("workflows_bucket_retention_days"),
                  "live": bool(current_app.config.get("RUN_FILES")),
                  "fresh": bool(r["fresh"]),
+                 "group": (json.loads(r["params_json"] or "{}") or {}).get("group"),
+                 "summary": _summary_head(conn, r["id"]),
                  "cancellable": r["state"] in ("queued", "running") and not r["cancel_requested"],
                  "retryable": r["state"] in ("failed", "cancelled") and attempts[-1]["attempt"] == r["attempt"]})
     return view
+
+
+def _summary_head(conn, run_id):
+    from . import results
+    s = results.get(conn, run_id)
+    return None if s is None else {"status": s["status"], "headline": s["headline"], "problems": len(s["problems"])}
 
 
 def _console_url(uri):

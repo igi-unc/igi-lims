@@ -17,23 +17,33 @@
     <a href="{{ url_for('participants.list_participants') }}">Participants</a>
     <a href="{{ url_for('main.browse') }}">Samples</a>
     <a href="{{ url_for('main.register') }}">Register</a>
-    <a href="{{ url_for('queue.index') }}">Queue{% if queue_count %} <span class="badge q-badge">{{ queue_count }}</span>{% endif %}</a>
-    <a href="{{ url_for('analysis.overview') }}">Analysis</a>
-    <a href="{{ url_for('qc.samples') }}">QC</a>
     <a href="{{ url_for('main.scan') }}">Scan</a>
-    <a href="{{ url_for('admin.audit_log') }}">Audit</a>
-    <a href="{{ url_for('printing.jobs') }}">Print queue</a>
+    <span class="nav-sep" aria-hidden="true">|</span>
+    <a href="{{ url_for('queue.index') }}">Task Queue{% if queue_count %} <span class="badge q-badge">{{ queue_count }}</span>{% endif %}</a>
+    <span class="nav-sep" aria-hidden="true">|</span>
+    <a href="{{ url_for('qc.samples') }}">QC</a>
+    <a href="{{ url_for('analysis.overview') }}">Analysis</a>
+    <a href="{{ url_for('results.index') }}">Results</a>
     {% if g.user.role == 'admin' %}
+    <span class="nav-sep" aria-hidden="true">|</span>
     <a href="{{ url_for('admin.code_lists') }}">Codes</a>
     <a href="{{ url_for('admin.rule_table') }}">Rules</a>
     <a href="{{ url_for('admin.fields') }}">Fields</a>
     <a href="{{ url_for('admin.users') }}">Users</a>
     {% endif %}
   </nav>
+  <div class="right">
+  <nav class="tools">
+    <span class="nav-sep" aria-hidden="true">|</span>
+    <a href="{{ url_for('admin.audit_log') }}">Audit</a>
+    <a href="{{ url_for('printing.jobs') }}">Print queue</a>
+    <span class="nav-sep" aria-hidden="true">|</span>
+  </nav>
   <form class="jump" action="{{ url_for('main.go') }}" method="get">
     <input type="text" name="q" placeholder="Scan or type a sample ID, LIMS number or participant" autocomplete="off">
   </form>
   <span class="who">{{ g.user.display_name }} ({{ g.user.role }}) · <a href="{{ url_for('auth.change_password') }}">password</a> · <a href="{{ url_for('auth.logout') }}">log out</a></span>
+  </div>
   {% endif %}
 </header>
 <main>

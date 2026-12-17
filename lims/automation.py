@@ -875,7 +875,13 @@ def run_dict(conn, r):
             "supersedes": fmt("r", r["supersedes"]), "bypass_ids": json.loads(r["bypass_ids_json"]),
             "cancel_requested": bool(r["cancel_requested"]), "fresh": bool(r["fresh"]), "flagged": bool(r["flagged"]),
             "group": (json.loads(r["params_json"] or "{}") or {}).get("group"), "created_at": r["created_at"],
-            "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"], "progress": run_progress(r)}
+            "started": r["started"], "ended": r["ended"], "detail_code": r["detail_code"], "progress": run_progress(r),
+            "summary": _summary_ref(conn, r["id"])}
+
+
+def _summary_ref(conn, run_id):
+    from . import results
+    return results.ref(conn, run_id)
 
 
 def run_progress(r):

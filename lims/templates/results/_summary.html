@@ -1,0 +1,27 @@
+{# One run's summary (lims/results.py), drawn the same way for every workflow. #}
+{% macro hint(h) %}{% if h %}<span class="tag hint-{{ h }}">{{ h }}</span>{% endif %}{% endmacro %}
+{% macro value(v) %}{% if v is none %}<span class="muted">–</span>{% elif v is number %}{{ '{:,}'.format(v) if v is integer else ('{:,.4g}'.format(v) if v < 1000 else '{:,.1f}'.format(v)) }}{% else %}{{ v }}{% endif %}{% endmacro %}
+{% macro headline(items) %}<dl class="headline">{% for f in items %}<div class="hl{% if f.hint %} hl-{{ f.hint }}{% endif %}"{% if f.note %} title="{{ f.note }}"{% endif %}><dt>{{ f.label }}</dt><dd>{{ value(f.value) }}</dd></div>{% endfor %}</dl>{% endmacro %}
+{% macro summary(s) %}
+{% if s.status != 'ok' %}<div class="flash {{ 'error' if s.status == 'failed' else 'warn' }}">{% if s.status == 'failed' %}The summary could not be made.{% else %}Part of the summary is missing.{% endif %}
+  {% if s.problems %}<ul class="small">{% for p in s.problems %}<li>{{ p }}</li>{% endfor %}</ul>{% endif %}</div>{% endif %}
+{% if s.headline %}{{ headline(s.headline) }}{% endif %}
+{% if s.sections %}<nav class="toc small">{% for sec in s.sections %}<a href="#sec-{{ loop.index }}">{{ sec.title }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</nav>{% endif %}
+{% for sec in s.sections %}
+<section class="card summary-sec" id="sec-{{ loop.index }}">
+  <h2>{{ sec.title }}</h2>
+  {% if sec.note %}<p class="muted small">{{ sec.note }}</p>{% endif %}
+  {% if sec.facts %}<table class="compact facts"><tbody>{% for f in sec.facts %}<tr><th{% if f.label.startswith('  ') %} class="sub"{% endif %}>{{ f.label|trim }}</th><td>{{ value(f.value) }} {{ hint(f.hint) }}{% if f.note %} <span class="muted small">{{ f.note }}</span>{% endif %}</td></tr>{% endfor %}</tbody></table>{% endif %}
+  {% for t in sec.tables or [] %}
+  <div class="summary-table">
+  {% if t.caption %}<p class="muted small">{{ t.caption }}</p>{% endif %}
+  <table class="compact"><thead><tr>{% for c in t.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead><tbody>
+  {% for row in t.rows %}{% set h = (t.row_hints or [])[loop.index0] if t.row_hints and loop.index0 < t.row_hints|length else none %}<tr{% if h %} class="row-{{ h }}"{% endif %}>{% for v in row %}<td{% if v is number %} class="num"{% endif %}>{{ value(v) }}</td>{% endfor %}</tr>{% endfor %}
+  </tbody></table>
+  {% if t.total > t.rows|length %}<p class="muted small">{{ t.rows|length }} of {{ '{:,}'.format(t.total) }} shown; the full table is among the files.</p>{% endif %}
+  </div>
+  {% endfor %}
+  {% if sec.files %}<ul class="files small">{% for f in sec.files %}<li><a href="{{ f.uri|console_url }}" target="_blank" rel="noopener">{{ f.label }}</a>{% if f.note %} <span class="muted">{{ f.note }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
+</section>
+{% endfor %}
+{% endmacro %}

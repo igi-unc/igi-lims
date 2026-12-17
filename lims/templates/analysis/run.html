@@ -2,6 +2,11 @@
 <h1>Workflow run <code>{{ r.run_id }}</code> <span class="pl st-{{ r.state }}">{{ r.state }}</span>
   <a class="btn secondary" href="{{ url_for('analysis.overview') }}">Analysis</a></h1>
 
+{% from "results/_summary.html" import headline %}
+{% if r.summary %}<div class="card result-row">
+  <h2>Results <a class="small" href="{{ url_for('results.run', run_id=r.run_id) }}">open the summary</a>{% if r.summary.status != 'ok' %} <span class="tag {{ 'warn' if r.summary.status == 'failed' else '' }}">{{ 'no summary' if r.summary.status == 'failed' else 'partial' }}</span>{% endif %}</h2>
+  {% if r.summary.headline %}{{ headline(r.summary.headline) }}{% endif %}
+</div>{% endif %}
 <div class="card">
 <table class="compact"><tbody>
 <tr><th>Workflow</th><td>{{ r.workflow }} <span class="muted small">{{ r.version }}</span>{% if r.trigger != 'auto' %} <span class="tag">{{ r.trigger }}</span>{% endif %}</td></tr>
