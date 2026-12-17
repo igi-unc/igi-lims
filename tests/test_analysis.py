@@ -117,7 +117,7 @@ def test_dashboard_follows_libraries_and_runs(app, worker, client, tubes):
     assert [s["state"] for s in d["stages"]][-3:] == ["analysis", "summarizing", "reports"]
 
     # an analysis workflow on the eligible library: running workflows -> summarizing results -> reports available
-    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "rna_quant", "library_ids": [wes],
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "lens", "library_ids": [wes],
                                           "reason": "dashboard test"})
     assert r.status_code == 200, r.get_json()
     arid = r.get_json()["run_id"]

@@ -1,4 +1,4 @@
-{% extends "base.html" %}{% block title %}{{ p.participant_id }} · IGI LIMS{% endblock %}{% block content %}
+{% extends "base.html" %}{% from "_macros.html" import reason_picker %}{% block title %}{{ p.participant_id }} · IGI LIMS{% endblock %}{% block content %}
 <h1>Participant <code>{{ p.participant_id }}</code> <span class="muted">UNC{{ p.unc_number }}</span> <a class="btn secondary" href="{{ url_for('main.browse', participant=p.participant_id) }}">Tree view</a></h1>
 <div class="card">
 <table class="compact"><tbody>
@@ -63,7 +63,7 @@
 {% if qc_active %}<p class="muted small">A QC run is queued or running for this participant; QC can be re-run once it ends.</p>
 {% else %}
 <p class="muted small">Re-running QC puts the ticked libraries back through QC with the current QC workflow, from scratch. The libraries not ticked keep their results; those that passed are used as earlier profiles, so the same-person check still compares against them.</p>
-<label>Reason <input name="reason" required size="60" placeholder="QC workflow fixed the single-cell read-length check"></label>
+<p>{{ reason_picker(run_reasons, "Why QC runs again") }}</p>
 <p><button class="btn">Re-run QC on the ticked libraries</button></p>
 <p id="rerun-error" class="flash error" hidden></p>
 {% endif %}{% endif %}
@@ -75,11 +75,13 @@
     e.preventDefault();
     var ids = Array.prototype.map.call(form.querySelectorAll("input[name=lib]:checked"), function (c) { return parseInt(c.value, 10); });
     if (!ids.length) { box.hidden = false; box.textContent = "Tick at least one library."; return; }
+    var why = igiReason(form);
+    if (!why) { box.hidden = false; box.textContent = "Say why QC runs again."; return; }
     if (!window.confirm("Re-run QC on " + ids.map(function (i) { return "L" + i; }).join(", ") + "?")) return;
     var button = form.querySelector("button");
     button.disabled = true;
     fetch("{{ url_for('automation.rerun_qc', pid=p.participant_id) }}", {method: "POST", credentials: "same-origin",
-          headers: {"Content-Type": "application/json"}, body: JSON.stringify({library_ids: ids, reason: form.reason.value.trim()})})
+          headers: {"Content-Type": "application/json"}, body: JSON.stringify(Object.assign({library_ids: ids}, why))})
       .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
       .then(function (res) {
         if (res.ok && res.body.run_id) { window.location = "{{ url_for('analysis.run', run_id='RUNID') }}".replace("RUNID", res.body.run_id); return; }
@@ -92,6 +94,42 @@
 </script>{% endif %}
 {% else %}<p class="muted">No sequencing libraries yet.</p>{% endif %}
 </div>
+{% if launchable %}<div class="card" id="start">
+<h2>Start a workflow</h2>
+<p class="muted small">Only QC starts by itself (when a delivery is confirmed). These workflows run when someone starts them here. A first run needs no reason; running a workflow again does.</p>
+<table class="compact"><thead><tr><th>Workflow</th><th>Libraries</th><th></th></tr></thead><tbody>
+{% for w in launchable %}<tr><td>{{ w.workflow }} <span class="muted small">{{ w.version }} · {{ w.runner }}</span></td>
+<td>{% if w.ready %}{% for l in w.libraries %}<code>L{{ l.library_id }}</code> <span class="muted small">{{ l.library_type }}</span>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">{{ w.why }}</span>{% endif %}</td>
+<td>{% if w.ready and g.user.role != 'viewer' %}<form class="start-wf" data-workflow="{{ w.workflow }}" data-libs="{{ w.libraries|map(attribute='library_id')|join(',') }}">{% if w.rerun or w.unmet %}{{ reason_picker(run_reasons, "Why it runs again" if w.rerun else "Why without " ~ w.unmet|join(', ')) }} {% endif %}<button class="btn">{{ 'Run ' ~ w.workflow ~ ' again' if w.rerun else 'Start ' ~ w.workflow }}</button></form>{% endif %}</td></tr>{% endfor %}
+</tbody></table>
+<p id="start-error" class="flash error" hidden></p>
+{% if g.user.role != 'viewer' %}<script>
+(function () {
+  var box = document.getElementById("start-error");
+  document.querySelectorAll("form.start-wf").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var wf = form.getAttribute("data-workflow"), ids = form.getAttribute("data-libs").split(",").map(Number);
+      var why = igiReason(form);
+      if (form.querySelector(".reason-pick") && !why) { box.hidden = false; box.textContent = "Say why " + wf + " runs again."; return; }
+      if (!window.confirm("Start " + wf + " on " + ids.map(function (i) { return "L" + i; }).join(", ") + "?")) return;
+      var button = form.querySelector("button");
+      button.disabled = true;
+      fetch("{{ url_for('automation.launch_run') }}", {method: "POST", credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(Object.assign({participant: "{{ p.participant_id }}", workflow: wf, library_ids: ids}, why || {}))})
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return {ok: r.ok, status: r.status, body: j}; }); })
+        .then(function (res) {
+          if (res.ok && res.body.run_id) { window.location = "{{ url_for('analysis.run', run_id='RUNID') }}".replace("RUNID", res.body.run_id); return; }
+          button.disabled = false;
+          box.hidden = false;
+          box.textContent = (res.body && (res.body.error || (res.body.problems || []).join("; "))) || ("The LIMS answered " + res.status + ".");
+        });
+    });
+  });
+})();
+</script>{% endif %}
+</div>{% endif %}
 <div class="card">
 <h2>Workflow runs</h2>
 {% if runs %}
@@ -107,4 +145,5 @@
 {% else %}<tr><td colspan="6" class="muted">No collections registered.</td></tr>{% endfor %}
 </tbody></table>
 </div>
+<script src="{{ url_for('static', filename='reason.js') }}"></script>
 {% endblock %}

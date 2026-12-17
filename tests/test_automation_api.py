@@ -319,19 +319,36 @@ def test_qc_gate_bypass_runs_and_withdrawal(app, worker, client, tubes):
     assert client.post(f"/runs/{rid}/retry", json={}).status_code == 409     # an input is withdrawn
 
 
-def test_manual_launch_is_a_bypass(app, worker, client, tubes):
+def test_manual_launch_needs_a_reason_only_to_run_again(app, worker, client, tubes):
     L = confirmed(worker, client, tubes)
     r = client.post("/runs/launch", json={"participant": "P101", "workflow": "lens", "reason": "urgent"})
     assert r.status_code == 400                                     # no eligible libraries yet
-    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "qc", "reason": "re-run QC by hand"})
-    assert r.status_code == 200, r.get_json()
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "qc"})
+    assert r.status_code == 200, r.get_json()                       # a first run: no reason
     run = r.get_json()
-    assert run["trigger"] == "manual" and run["state"] == "queued" and len(run["bypass_ids"]) == 1
+    assert run["trigger"] == "manual" and run["state"] == "queued" and run["bypass_ids"] == []
     assert run["input_library_ids"] == sorted(L.values())
-    assert client.post("/runs/launch", json={"participant": "P101", "workflow": "qc", "reason": "again"}).status_code == 409
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "qc"})
+    assert r.status_code == 400 and "runs again" in r.get_json()["problems"][0]
+    assert client.post("/runs/launch", json={"participant": "P101", "workflow": "qc", "reason_code": "R999"}).status_code == 400
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "qc", "reason_code": "R003"})
+    assert r.status_code == 200, r.get_json()                       # same libraries: a new run, not an attempt
+    again = r.get_json()
+    assert again["idempotency_key"] == A.idempotency_key("qc", "1.0.0-dev", sorted(L.values()), {"rerun": 2})
+    assert again["supersedes"] == run["run_id"]
     with app.app_context():
-        b = get_db().execute("SELECT * FROM bypass WHERE gate='launch_conditions'").fetchone()
-    assert b["subject_id"] == "P101" and b["subject_workflow"] == "qc" and b["username"] == "bob"
+        row = get_db().execute("SELECT reason FROM audit_log WHERE table_name='workflow_run' AND record_id=? "
+                               "AND reason IS NOT NULL", (again["run_id"],)).fetchone()
+        assert row["reason"] == "New or corrected input data"
+        assert get_db().execute("SELECT count(*) FROM bypass WHERE gate='launch_conditions'").fetchone()[0] == 0
+    # a new reason joins the list; the same words again reuse it
+    r = client.post("/runs/launch", json={"participant": "P101", "workflow": "qc", "reason": "  Vendor  re-sent the reads "})
+    assert r.status_code == 200
+    with app.app_context():
+        assert [x["meaning"] for x in A.run_reasons(get_db())][-1] == "Vendor re-sent the reads"
+    client.post("/runs/launch", json={"participant": "P101", "workflow": "qc", "reason": "vendor re-sent the reads"})
+    with app.app_context():
+        assert sum(x["meaning"].lower() == "vendor re-sent the reads" for x in A.run_reasons(get_db())) == 1
 
 
 def test_close_unverified_delivery(app, worker, client, tubes):
