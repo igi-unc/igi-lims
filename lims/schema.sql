@@ -369,12 +369,14 @@ CREATE TABLE IF NOT EXISTS delivery_file (
     computed_md5     TEXT,
     vendor_md5       TEXT,
     state            TEXT NOT NULL CHECK (state IN ('landed','verified','mismatch','unlisted','promoted')),
-    data_uri         TEXT,                            -- set when promoted; the object name never changes after that
+    data_uri         TEXT,                            -- set when copied into the data bucket (promoted), after confirmation
     is_reads         INTEGER NOT NULL DEFAULT 1,
     manifest_path    TEXT,
     library_id       INTEGER,                         -- proposed or confirmed library (set by the LIMS, not the worker)
     ignored          INTEGER NOT NULL DEFAULT 0,      -- a person marked it as not belonging to any library
     canonical_name   TEXT,                            -- nomenclature v2.3 name, set on confirmation (decision W1)
+    data_name        TEXT,                            -- its name under deliveries/<delivery>/ in the data bucket, set on
+                                                      -- confirmation; the worker copies it there (null: stays put)
     updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     UNIQUE (delivery_id, incoming_path)
 );

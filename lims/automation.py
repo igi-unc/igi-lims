@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+import posixpath
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -37,7 +38,7 @@ GATES = ("delivery_verification", "association_check", "qc_status", "same_person
 EVIDENCE = ("output_id", "lims_number", "sample_id", "sample_sheet", "none")
 TASK_KINDS = ("delivery_incomplete", "delivery_no_manifest", "file_mismatch", "file_unlisted", "promotion_failed",
               "identity_failed", "duplicate_library_type", "library_withdrawn", "library_blocked", "run_failed",
-              "run_stale", "missing_slack_id", "checksum_failed", "hla_alleles_needed")
+              "run_stale", "missing_slack_id", "checksum_failed", "hla_alleles_needed", "files_not_kept")
 SUBJECT_TYPES = ("delivery", "delivery_file", "library", "participant", "run")
 ASSIGNEE_ROLES = ("admins", "confirmers", "subscribers_deliveries", "subscribers_runs")
 
@@ -223,9 +224,24 @@ def delivery_dict(conn, d):
     for r in conn.execute("SELECT state, count(*) AS n FROM delivery_file WHERE delivery_id=? GROUP BY state", (d["id"],)):
         counts[r["state"]] = r["n"]
         counts["files"] += r["n"]
+    copying = sum(1 for f in conn.execute("SELECT state, data_name, data_uri FROM delivery_file WHERE delivery_id=?",
+                                          (d["id"],)) if _to_copy(f)) if d["state"] == "associated" else 0
     return {"delivery_id": fmt("d", d["id"]), "vendor": d["vendor_code"], "folder": d["folder"], "state": d["state"],
             "unverified": bool(d["unverified"]), "first_seen": d["first_seen"], "last_upload_at": d["last_upload_at"],
-            "completed_at": d["completed_at"], "closed_by": d["closed_by"], "counts": counts}
+            "completed_at": d["completed_at"], "closed_by": d["closed_by"], "counts": counts, "copying": copying}
+
+
+def _to_copy(f):
+    """A file confirmation named (data_name) that is not yet in the data bucket under that name: the worker copies it."""
+    return f["data_name"] is not None and (f["state"] != "promoted" or not (f["data_uri"] or "").endswith("/" + f["data_name"]))
+
+
+def _file_ready(d, f):
+    """Verified, so the delivery may await confirmation: its checksum matched the manifest (or, in a delivery a person
+    closed unverified, was computed). Files stay in the incoming bucket until the delivery is confirmed; `promoted`
+    marks files copied before 2026-12-16, when promotion happened on arrival."""
+    return f["state"] in ("verified", "promoted") or (bool(d["unverified"]) and f["state"] == "unlisted"
+                                                       and f["computed_md5"] is not None)
 
 
 def _file_dict(f):
@@ -233,7 +249,7 @@ def _file_dict(f):
             "computed_md5": f["computed_md5"], "vendor_md5": f["vendor_md5"], "state": f["state"],
             "data_uri": f["data_uri"], "is_reads": bool(f["is_reads"]), "manifest_path": f["manifest_path"],
             "ignored": bool(f["ignored"]), "library_id": f["library_id"], "canonical_name": f["canonical_name"],
-            "updated_at": f["updated_at"]}
+            "data_name": f["data_name"], "updated_at": f["updated_at"]}
 
 
 def delivery_detail(conn, delivery_id):
@@ -292,10 +308,9 @@ def set_delivery_state(conn, delivery_id, body):
         return delivery_dict(conn, d)
     completed = d["completed_at"]
     if state == "awaiting_association":
-        n = _row(conn, "SELECT count(*) AS n, sum(CASE WHEN state='promoted' THEN 1 ELSE 0 END) AS p FROM delivery_file "
-                       "WHERE delivery_id=?", (d["id"],))
-        if not n["n"] or n["n"] != n["p"]:
-            raise Conflict("every file must be promoted before the delivery awaits association")
+        fs = conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],)).fetchall()
+        if not fs or not all(_file_ready(d, f) for f in fs):
+            raise Conflict("every file must be verified before the delivery awaits association")
         completed = completed or now()
     else:
         completed = None
@@ -358,7 +373,7 @@ def upsert_files(conn, delivery_id, body):
     if problems:
         raise Invalid(problems)
     if d["state"] == "associated":
-        raise Conflict("the delivery is associated; new or changed files need a new delivery folder")
+        return _record_copies(conn, d, files)
     stamp, uploaded = now(), False
     for f in files:
         old = _row(conn, "SELECT * FROM delivery_file WHERE delivery_id=? AND incoming_path=?", (d["id"], f["incoming_path"]))
@@ -388,6 +403,62 @@ def upsert_files(conn, delivery_id, body):
     if uploaded:
         conn.execute("UPDATE delivery SET last_upload_at=? WHERE id=?", (stamp, d["id"]))
     return delivery_detail(conn, d["id"])
+
+
+def _record_copies(conn, d, files):
+    """The worker's report that files of a confirmed delivery are now in the data bucket under the names confirmation
+    gave them (data_name). Each reads file of a library gets its data_file row now: until then no run can use it."""
+    rows = {}
+    for f in files:
+        old = _row(conn, "SELECT * FROM delivery_file WHERE delivery_id=? AND incoming_path=?", (d["id"], f["incoming_path"]))
+        if old is None or f["state"] != "promoted" or old["data_name"] is None \
+                or not f["data_uri"].endswith(f"/deliveries/{fmt('d', d['id'])}/{old['data_name']}") \
+                or f["generation"] != old["generation"]:
+            raise Conflict("the delivery is associated: only copies of its files, under the names confirmation gave "
+                           "them, can be recorded; new or changed files need a new delivery folder")
+        rows[f["incoming_path"]] = (old, f)
+    stamp = now()
+    for path, (old, f) in rows.items():
+        if not _to_copy(old):
+            continue                                    # recorded before (a repeated report)
+        md5 = f.get("computed_md5") or old["computed_md5"]
+        conn.execute("UPDATE delivery_file SET state='promoted', data_uri=?, computed_md5=?, updated_at=? WHERE id=?",
+                     (f["data_uri"], md5, stamp, old["id"]))
+        _audit(conn, "delivery_file", f"{fmt('d', d['id'])}:{path}", "update", WORKER,
+               before={"state": old["state"], "data_uri": old["data_uri"]}, after={"state": "promoted", "data_uri": f["data_uri"]})
+        if old["library_id"] is not None and not old["ignored"]:
+            _add_data_file(conn, d, {**dict(old), "data_uri": f["data_uri"], "computed_md5": md5},
+                           _library_row(conn, old["library_id"]), d["confirmed_by"] or WORKER)
+    return delivery_detail(conn, d["id"])
+
+
+def _add_data_file(conn, d, f, lib, recorded_by):
+    """The data_file row for one reads file of a confirmed library, once the file is in the data bucket."""
+    if _row(conn, "SELECT 1 FROM data_file WHERE uri=? AND library_id=? AND deleted_at IS NULL", (f["data_uri"], lib["id"])):
+        return
+    lt = library_types()[lib["library_type"]]
+    codes = {(r["category"], r["code"]) for r in conn.execute(
+        "SELECT category, code FROM code_list WHERE category IN ('assay','platform') AND active=1")}
+    assay = lt["assay"] if ("assay", lt["assay"]) in codes else None
+    platform = lt["platform"] if ("platform", lt["platform"]) in codes else None
+    cur = conn.execute("INSERT INTO data_file(sample_id, uri, assay_code, platform_code, checksum_md5, notes, "
+                       "library_id, recorded_by) VALUES (?,?,?,?,?,?,?,?)",
+                       (lib["sample_id"], f["data_uri"], assay, platform, f["computed_md5"] or f["vendor_md5"],
+                        f"Delivery {fmt('d', d['id'])}, {lib['output_id']} (library {fmt('lib', lib['id'])}), {lt['code']}"
+                        + ("" if f["computed_md5"] else " (checksum from the vendor; not verified)"), lib["id"], recorded_by))
+    _audit(conn, "data_file", cur.lastrowid, "insert", recorded_by,
+           after={"library_id": lib["id"], "delivery": fmt("d", d["id"]), "md5": f["computed_md5"]})
+
+
+def _copying(conn, lib_ids):
+    """Libraries whose files are not all in the data bucket yet (confirmed, the worker still copying)."""
+    out = []
+    for lid in lib_ids:
+        fs = conn.execute("SELECT f.state, f.data_name, f.data_uri FROM delivery_file f JOIN delivery d ON d.id = f.delivery_id "
+                          "WHERE f.library_id=? AND f.ignored=0 AND d.state='associated'", (lid,)).fetchall()
+        if any(_to_copy(f) for f in fs):
+            out.append(lid)
+    return out
 
 
 def _release_proposals(conn, delivery_id, actor, keep=()):
@@ -672,7 +743,7 @@ def library_dict(conn, lib):
             "association_disagreement": bool(lib["association_disagreement"]), "flagged_runs": flagged,
             "library": fmt("lib", root_id(lib)), "topup_of": lib["topup_of"],
             "library_qc": dict(zip(("status", "note"), library_qc_status(conn, lib))),
-            "cumulative_checks": _cumulative_checks(conn, lib)}
+            "cumulative_checks": _cumulative_checks(conn, lib), "data_ready": not _copying(conn, [lib["id"]])}
 
 
 def list_libraries(conn, states):
@@ -883,6 +954,9 @@ def create_run(conn, body):
             problems.append(f"library {lid} does not belong to {part}")
         elif lib["state"] not in allowed:
             problems.append(f"library {lid} is {lib['state']}; {wf} takes {' or '.join(allowed)} libraries")
+    copying = _copying(conn, [lid for lid in ids if isinstance(lid, int)])
+    if copying and not problems:
+        raise Conflict("still being copied into the data bucket: " + ", ".join(_names(conn, copying)))
     grp = body["params"].get("group") if isinstance(body["params"], dict) else None
     if grp is not None:
         from . import groups as G
@@ -1506,6 +1580,25 @@ def canonical_name(sample_id, tag, output_id, incoming_path):
     return f"{sample_id}_{tag}_{output_id}{rest}"
 
 
+def data_names(folder, reads, others):
+    """Each file's name under the delivery's folder in the data bucket. reads: {incoming_path: (sample ID_tag_output
+    ID, v2.3 name)}, kept flat; two reads files that would share a name (the same name in two subfolders) take their
+    subfolder into it, after the output ID. others:
+    incoming paths of files that are not reads (reports, sample sheets, manifests), kept under their own relative path."""
+    out = {p: p[len(folder) + 1:] for p in others}
+    counts = {}
+    for _, n in reads.values():
+        counts[n] = counts.get(n, 0) + 1
+    for p, (pre, n) in reads.items():
+        sub = posixpath.dirname(p[len(folder) + 1:]).replace("/", "-")
+        out[p] = f"{pre}_{sub}{n[len(pre):]}" if counts[n] > 1 and sub else n
+    clash = len(set(out.values())) != len(out)
+    if clash:
+        raise Invalid("two files of this delivery would get the same name in the data bucket; ask the facility to "
+                      "re-deliver with distinct names")
+    return out
+
+
 def proposals_token(conn, delivery_id):
     """A short fingerprint of the worker's current proposals (which library each file is proposed for). The Queue page
     sends back the one it was drawn from, so a confirmation made from a page the worker has since changed is refused."""
@@ -1666,8 +1759,8 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
     unplaced = [p for p, f in files.items() if f["is_reads"] and p not in used and p not in ignored]
     if unplaced:
         problems.append(f"{len(unplaced)} reads file(s) belong to no library and are not marked ignored")
-    if any(f["state"] != "promoted" for f in files.values()):
-        problems.append("every file must be promoted first")
+    if any(not _file_ready(d, f) for f in files.values()):
+        problems.append("every file must be verified first")
     for path in used:
         uri = files[path]["data_uri"] if path in files else None
         other = _row(conn, "SELECT s.serial FROM data_file f JOIN sample s USING(sample_id) WHERE f.uri=? "
@@ -1677,11 +1770,9 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
     if problems:
         raise Invalid(problems)
 
-    stamp = now()
+    stamp, placed = now(), {}
     _release_proposals(conn, d["id"], user, keep=kept)
     conn.execute("UPDATE delivery_file SET library_id=NULL WHERE delivery_id=?", (d["id"],))
-    codes = {(r["category"], r["code"]) for r in conn.execute(
-        "SELECT category, code FROM code_list WHERE category IN ('assay','platform') AND active=1")}
     done, tasks = [], []
     for p in plan:
         if p["submitted"]:
@@ -1727,19 +1818,8 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
                           **({"doubts": p["doubts"]} if p["doubts"] else {})}, reason=p["reason"] or None)
             if p["why"]:
                 _bypass(conn, user, "association_check", "library", lid, p["reason"])
-        assay = lt["assay"] if ("assay", lt["assay"]) in codes else None
-        platform = lt["platform"] if ("platform", lt["platform"]) in codes else None
         for path in p["files"]:
-            f = files[path]
-            conn.execute("UPDATE delivery_file SET library_id=?, canonical_name=?, ignored=0 WHERE id=?",
-                         (lid, canonical_name(lib_sid, lt["tag"], oid, path), f["id"]))
-            cur = conn.execute("INSERT INTO data_file(sample_id, uri, assay_code, platform_code, checksum_md5, notes, "
-                               "library_id, recorded_by) VALUES (?,?,?,?,?,?,?,?)",
-                               (lib_sid, f["data_uri"], assay, platform, f["computed_md5"] or f["vendor_md5"],
-                                f"Delivery {fmt('d', d['id'])}, {oid} (library {fmt('lib', lid)}), {lt['code']}"
-                                + ("" if f["computed_md5"] else " (checksum from the vendor; not verified)"), lid, user))
-            _audit(conn, "data_file", cur.lastrowid, "insert", user,
-                   after={"library_id": lid, "delivery": fmt("d", d["id"]), "md5": f["computed_md5"]})
+            placed[path] = (lid, f"{lib_sid}_{lt['tag']}_{oid}", canonical_name(lib_sid, lt["tag"], oid, path))
         done.append(lid)
         part = _participant_of(conn, lib_sid)
         dup = _row(conn, "SELECT count(DISTINCT COALESCE(l.topup_of, l.id)) AS n FROM library l JOIN sample s "
@@ -1752,8 +1832,18 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
                                           "assignee_roles": ["confirmers"]}, user)
             if created:
                 tasks.append(t["task_id"])
-    for path in ignored:
-        conn.execute("UPDATE delivery_file SET ignored=1 WHERE delivery_id=? AND incoming_path=?", (d["id"], path))
+    names = data_names(d["folder"], {p: (pre, n) for p, (_, pre, n) in placed.items()},
+                       [p for p, f in files.items() if not f["is_reads"]])
+    for path, f in files.items():
+        lid = placed[path][0] if path in placed else None
+        canon = names.get(path) if path in placed else None
+        # Where the worker copies it: reads of a library under their v2.3 name, other files under their own path. A file
+        # copied before this change (promoted on arrival, no data_name) stays where it is. Ignored reads stay in incoming.
+        target = names.get(path) if (f["state"] != "promoted" or f["data_name"] is not None) else None
+        conn.execute("UPDATE delivery_file SET library_id=?, canonical_name=?, data_name=?, ignored=? WHERE id=?",
+                     (lid, canon, target, 1 if path in ignored else 0, f["id"]))
+        if lid is not None and not _to_copy({"state": f["state"], "data_name": target, "data_uri": f["data_uri"]}):
+            _add_data_file(conn, d, f, _library_row(conn, lid), user)       # already in place
     conn.execute("UPDATE delivery SET state='associated', confirmed_by=?, confirmed_at=? WHERE id=?", (user, stamp, d["id"]))
     _audit(conn, "delivery", fmt("d", d["id"]), "confirm", user, before={"state": d["state"]},
            after={"state": "associated", "libraries": done, "ignored_files": len(ignored)})
@@ -1761,7 +1851,8 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
 
 
 def close_unverified(conn, delivery_id, user, reason):
-    """Delivery-verification bypass: the worker promotes the files present and the delivery is flagged unverified."""
+    """Delivery-verification bypass: the files present count as verified (the worker computes their checksums) and
+    the delivery is flagged unverified. They are copied into the data bucket when the delivery is confirmed."""
     reason = _need_reason(reason)
     d = _delivery_row(conn, delivery_id)
     if d["state"] not in ("receiving", "incomplete"):
@@ -2015,6 +2106,10 @@ def launch_run(conn, user, participant, workflow, reason=None, library_ids=None,
     if not libs:
         raise Invalid(f"{participant} has no {' or '.join(states)} libraries")
     _one_library_per_type(conn, libs)
+    copying = _copying(conn, [l["id"] for l in libs])
+    if copying:
+        raise Invalid("the worker is still copying the files of " + ", ".join(_names(conn, copying))
+                      + " into the data bucket: start it in a minute or two")
     ids = [l["id"] for l in libs]
     wf = wfs[workflow]
     gname = grow["name"] if grow is not None else None
