@@ -17,6 +17,7 @@ download under the system temp directory, which is what the QC parsers need).
 import hashlib
 import json
 import os
+import re
 import tempfile
 import urllib.parse
 import urllib.request
@@ -172,3 +173,33 @@ def backend():
     if cfg.get("SUPABASE_URL") and cfg.get("SUPABASE_SERVICE_KEY"):
         return SupabaseStorage(cfg["SUPABASE_URL"], cfg["SUPABASE_SERVICE_KEY"], cfg.get("STORAGE_BUCKET") or "lims-attachments")
     return LocalStorage(cfg["ATTACHMENT_DIR"])
+
+
+GS_URI = re.compile(r"^gs://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])/(.+)$")
+
+
+def read_run_file(uri, max_bytes=4 << 20):
+    """A small file a runner wrote (a run's live view), from config RUN_FILES: "gcs" or a local directory of
+    <bucket>/<path> copies. None when it is not there (yet), when RUN_FILES is unset, or when it is too big."""
+    where = current_app.config.get("RUN_FILES")
+    m = GS_URI.match(uri or "")
+    if not where or not m or ".." in m.group(2).split("/"):
+        return None
+    bucket, name = m.groups()
+    if where != "gcs":
+        path = os.path.join(where, bucket, *name.split("/"))
+        if not os.path.isfile(path) or os.path.getsize(path) > max_bytes:
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+    g = GcsStorage(bucket, current_app.config.get("STORAGE_EMULATOR_HOST"))
+    req = urllib.request.Request(f"{g.base}/storage/v1/b/{bucket}/o/{g._object(name)}?alt=media")
+    g._auth(req)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = r.read(max_bytes + 1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise RuntimeError("the LIMS may not read this run's files" if e.code == 403 else f"Cloud Storage read failed: HTTP {e.code}")
+    return data if len(data) <= max_bytes else None

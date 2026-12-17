@@ -100,6 +100,8 @@ ASSAY_LABELS = {"WES": "DNA_WES", "WGS": "DNA_WGS", "RSQ": "bulkRNA", "SCR": "sc
                 "TCR": "bulkTCR", "IPX": "immunopeptidome"}
 PLATFORM_LABELS = {"ILM": "Illumina", "ONT": "ONT", "10X": "10XGEX", "PAC": "PacBio", "MS": "MS"}
 TUMOR_SPECIMENS = ["PF", "TU", "LN", "BM"]       # source "tumor"; anything else is "normal"
+# Cohorts where more specimens are tumor (decision W2: tumor or normal comes from the tube's specimen).
+TUMOR_SPECIMENS_BY_COHORT = {"AM": ["PB", "BM"]}   # AML: blood and marrow carry the leukemia
 TCELL_FRACTIONS = ["TTC", "CD4", "CD8"]          # adds "_Tcell" to the source
 
 # ---------------------------------------------------------------------------
@@ -120,6 +122,10 @@ SUPABASE_SERVICE_KEY = os.environ.get("LIMS_SUPABASE_SERVICE_KEY") or os.environ
 STORAGE_BUCKET = os.environ.get("LIMS_STORAGE_BUCKET", "lims-attachments")
 ATTACHMENT_BUCKET = os.environ.get("LIMS_ATTACHMENT_BUCKET") or None      # Cloud Storage (Cloud Run); wins over the others
 STORAGE_EMULATOR_HOST = os.environ.get("STORAGE_EMULATOR_HOST") or None
+# Where the run page reads a run's live view (<results_uri>_run/live.json, written by the runner): "gcs" for
+# Cloud Storage with the service's own identity, or a local directory holding <bucket>/<path> copies (tests).
+# Unset: the run page has no live view.
+RUN_FILES = os.environ.get("LIMS_RUN_FILES") or None
 
 # Public demonstration instance: credentials shown on the login page, data rebuilt by
 # `flask demo-reset` or the /cron/demo-reset endpoint (Vercel cron with CRON_SECRET).

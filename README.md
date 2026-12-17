@@ -60,7 +60,7 @@ export FLASK_APP=app
 ```
 
 On Windows use `.venv\Scripts\` in place of `.venv/bin/` and `set FLASK_APP=app`.
-On Python 3.9 pip skips allotropy, so Import QC accepts TapeStation and Countess
+On Python 3.9 pip skips allotropy, so the instrument import accepts TapeStation and Countess
 files but not Qubit or NanoDrop until a newer Python is used.
 To reuse a database from another machine, copy its `instance/lims.db` (and the
 `instance/attachments` folder) into the clone before starting; the server must
@@ -157,7 +157,7 @@ http://127.0.0.1:5000 on the laptop.
   (library assay, peptide HLA class).
 * **Attachments** (traces, images, reports) are stored under `ATTACHMENT_DIR`
   with an md5, per tube.
-* **Import QC** takes one instrument export, shows each row with a suggested
+* **Import instrument results** (QC menu, Sample QC tab) takes one instrument export, shows each row with a suggested
   tube ID (auto-matched when the instrument sample name contains the tube ID),
   and writes the chosen values into the metadata fields with a link back to the
   stored file. Readers: Qubit 4 and NanoDrop One via
@@ -186,6 +186,11 @@ Wherever `<key>` appears, it may be a sample ID or a LIMS number (`42` or `00004
 | `/api/search?q=` | one lookup: sample ID, LIMS number, P number, UNC ID or part of an ID; compact results with page links |
 | `/api/files?assay=&participant=` | data files joined to tubes |
 | `/api/samples/<key>/registry-fields` | prefill for the Slack data librarian: `{found, lims_number, safe: {participant_id, sample_type, analyte, platform, library_type, species}, phi: {sample_id, unc_id, dates, operator}}`. `safe` uses the bot's vocabulary, `null` plus a reason where there is no clean mapping; everything outside `phi` may appear in a Slack channel; unknown tube = 404 `{found: false}` |
+
+### Automation (igi-automaton)
+
+Deliveries, libraries, workflow runs, tasks and Slack notices from the cloud worker have their own
+endpoints and session-only actions: see [docs/AUTOMATION.md](docs/AUTOMATION.md).
 
 ### Write-back from the data librarian
 
@@ -243,11 +248,18 @@ that row, so a scraper can safely run twice; a new run adds rows beside the old 
   one per quick-qc check; `qc_status` also accepts PASS/WARN/FAIL/NA. Put every field of the
   library's `*.metrics.json` in `metrics`: unknown names are kept and can be charted.
 
-**Sequencing QC** (menu) charts the results across libraries: verdicts per check, the
+**QC** (menu) has two tabs. **Sample QC** lists the instrument values on tubes (concentration,
+purity ratios, RIN/DIN/DV200, fragment size, cell counts and viability) with participant and
+material filters, and holds the import. **Sequencing QC** charts the results across libraries: verdicts per check, the
 distribution of any numeric metric by assay / platform / participant / cohort, a scatter of
 any two metrics, and a worst-first table. Filters narrow by participant, cohort, assay,
 platform and workflow; points link to the tube. The page draws plain SVG (no chart library)
 and reads `/seq-qc/data.json`. The demo has fictional quick-qc results ("demo values").
+
+**Analysis** (menu) is the automation dashboard: libraries by stage, runs in progress with task
+progress, each participant's latest run per workflow, and recent results. **Queue** (menu) is what
+waits on a person (deliveries to confirm, blocked libraries, open tasks), with the actions to clear
+it. See `docs/AUTOMATION.md`.
 
 ## Scanning kit and reagent boxes
 
@@ -415,7 +427,7 @@ config.py            ID format, runtime settings (database, storage, demo mode)
 app.py               entry point (flask / gunicorn)
 lims/schema.sql      tables
 lims/seed.py         initial code lists and derivation rules
-lims/demo.py         `flask seed-demo` / `flask demo-reset`: demonstration data and accounts
+lims/demo.py         `flask seed-demo` / `flask demo-reset` / `flask demo-submit`: demonstration data and accounts
 lims/db.py           SQLite or PostgreSQL connection; CLI commands
 lims/storage.py      attachment bytes: local directory or Supabase Storage bucket
 lims/ids.py          compose / parse / validate IDs, issue aliquots

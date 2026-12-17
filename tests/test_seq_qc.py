@@ -119,6 +119,17 @@ def test_quick_qc_libraries_and_checks(app, alice, monkeypatch):
     assert wes["metrics"] == {"mean_coverage": 42.0, "intron_frac": 0.01} and wes["checks"] == {"reads.coverage": "pass"} and wes["latest"]
     page = alice.get(f"/samples/{dna}").data.decode()
     assert "ad-wes-tumor" in page and "1 checks" in page and "Charts for P101" in page
+    # a whole-library result (automated QC names it L<library id>) takes assay and platform from the library's
+    # type, even when the tube's files span several assays
+    with app.app_context():
+        conn = get_db()
+        lid = conn.execute("INSERT INTO library(sample_id, library_type, state) VALUES (?, 'ad-ont-wgs-tumor', 'eligible')",
+                           (dna,)).lastrowid
+        conn.commit()
+    assert c.post(f"/api/samples/{dna}/qc", headers=WRITE, json={**body, "results": [
+        {"library": f"L{lid}", "qc_status": "PASS", "checks": [{"check": "reads.coverage", "status": "PASS"}]}]}).status_code in (200, 201)
+    row = next(r for r in alice.get("/seq-qc/data.json").get_json()["rows"] if r["library"] == f"L{lid}")
+    assert (row["assay"], row["platform"]) == ("WGS", "ONT")
 
 
 def test_qc_page_without_results_and_access(app, alice):

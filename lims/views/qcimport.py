@@ -19,6 +19,15 @@ def _suggest(conn, name):
     return ""
 
 
+@bp.route("/")
+@login_required
+def samples():
+    """QC menu, Sample QC tab: instrument results across tubes."""
+    from .. import sampleqc
+    return render_template("qc/samples.html", d=sampleqc.overview(get_db(), (request.args.get("participant") or "").strip() or None,
+                                                                 (request.args.get("material") or "").strip() or None))
+
+
 @bp.route("/import", methods=("GET", "POST"))
 @writer_required
 def upload():

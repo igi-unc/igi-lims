@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "queue/_task.html" import about, owner, kind_action, manage, close_form %}
+{% set t = v.task %}
+{% set can_act = g.user.role in ('admin', 'user') %}
+{% block title %}Task {{ t.task_id }}{% endblock %}
+{% block content %}
+<div class="card">
+<div class="pd-head">
+  <h1>Task {{ t.task_id }}: {{ t.kind|replace('_', ' ') }}</h1>
+  <span class="muted small"><a href="{{ url_for('queue.index') }}#tasks">Back to the Queue</a></span>
+</div>
+<div id="q-msg" class="flash" hidden role="status"></div>
+<table class="compact qt-kv">
+<tr><th>State</th><td>{% if t.state == 'open' %}{% if t.snoozed %}open, snoozed until {{ t.snoozed_until[:16]|replace('T', ' ') }} UTC{% else %}open for {{ t.waiting }}{% endif %}{% else %}closed {{ (t.closed or '')[:16]|replace('T', ' ') }} UTC by {{ t.closed_by }}{% endif %}</td></tr>
+<tr><th>About</th><td>{{ about(t) }}</td></tr>
+<tr><th>Owner</th><td>{{ owner(t) }}<br><span class="muted small">Assigned roles: {{ t.roles|join(', ')|replace('_', ' ') }}</span></td></tr>
+<tr><th>Opened</th><td>{{ t.created[:16]|replace('T', ' ') }} UTC by {{ t.created_by }}</td></tr>
+</table>
+{% if can_act and t.state == 'open' %}
+<h2>Act on it</h2>
+<div class="qt-act">{{ kind_action(t) }}{{ close_form(t) }}</div>
+{{ manage(t, v.owners) }}
+{% if t.snoozed %}<form class="qa qinline" data-url="{{ url_for('automation.snooze_task', tid=t.task_id) }}" data-done="Task {{ t.task_id }} is back in the queue.">
+  <input type="hidden" name="hours" value="0"><button type="submit" class="small secondary">Wake now</button></form>{% endif %}
+{% endif %}
+</div>
+
+<div class="card" id="notes">
+<h2>Notes</h2>
+<p class="muted small">What you found or did. Notes stay in the LIMS; they are never sent to Slack.</p>
+{% if v.notes %}<ul class="qt-notes">{% for n in v.notes %}<li><span class="muted small">{{ n.created[:16]|replace('T', ' ') }} UTC · {{ n.username }}</span><div class="wrap">{{ n.body }}</div></li>{% endfor %}</ul>
+{% else %}<p class="muted small">No notes yet.</p>{% endif %}
+{% if can_act %}<form class="qa" data-url="{{ url_for('automation.add_task_note', tid=t.task_id) }}" data-done="Note added.">
+  <textarea name="body" rows="3" maxlength="2000" required placeholder="e.g. emailed the vendor about the missing R2 file" style="width:100%"></textarea>
+  <button type="submit" class="small">Add note</button></form>{% endif %}
+</div>
+
+<div class="card">
+<h2>Slack messages</h2>
+<p class="muted small">Messages about this task, in its Slack thread. They name the task and its kind only. One still "waiting to be posted" goes out when the worker next posts notices; until Slack is set up for this LIMS, it stays waiting.</p>
+{% if v.notices %}<table class="compact"><thead><tr><th>Message</th><th>Recorded</th><th class="num">People mentioned</th><th>State</th></tr></thead><tbody>
+{% for n in v.notices %}<tr><td>{{ n.template }}</td><td class="small">{{ n.created[:16]|replace('T', ' ') }} UTC</td><td class="num">{{ n.mentions }}{% if not n.mentions %} <span class="muted small">(no Slack ID on file)</span>{% endif %}</td>
+<td>{% if n.sent %}{{ n.state }}{% else %}<span class="muted">{{ n.state }}</span>{% endif %}</td></tr>{% endfor %}
+</tbody></table>{% else %}<p class="muted small">None yet.</p>{% endif %}
+</div>
+
+<div class="card">
+<h2>History</h2>
+<table class="compact"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Reason</th></tr></thead><tbody>
+{% for h in v.history %}<tr><td class="small">{{ h.ts[:16]|replace('T', ' ') }} UTC</td><td>{{ h.username }}</td><td>{{ h.what }}</td><td class="small wrap">{{ h.reason or '' }}</td></tr>{% endfor %}
+</tbody></table>
+</div>
+{% if can_act %}<script src="{{ url_for('static', filename='queue.js') }}"></script>{% endif %}
+{% endblock %}

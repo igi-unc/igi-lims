@@ -8,7 +8,8 @@ PostgreSQL) and then gunicorn on `$PORT`. Infrastructure, secrets and the databa
 | --- | --- |
 | `LIMS_DATABASE_URL` | PostgreSQL URL (Cloud SQL private address, `sslmode=require`) |
 | `LIMS_SECRET_KEY` | session signing key; the app refuses to start on Cloud Run without one |
-| `LIMS_API_TOKEN` | the worker's write token (`X-Api-Token`) |
+| `LIMS_API_WRITE_TOKEN` | the worker's token (`X-Api-Token`); the automation API accepts nothing else |
+| `LIMS_PUBLIC_URL` | optional: base of the links in Slack notices (default: the URL the worker called) |
 | `LIMS_ATTACHMENT_BUCKET` | Cloud Storage bucket for attachments |
 | `LIMS_WORKERS`, `LIMS_THREADS` | gunicorn processes and threads (default 2 and 4) |
 
@@ -28,7 +29,9 @@ Demonstration data, attributed to an existing account (non-destructive; refuses 
 participant that already exists):
 
 ```
-flask --app app seed-demo --stage submitted     # every extract handed to sequencing, no data files yet
+flask --app app seed-demo --stage submitted     # every extract handed to sequencing, no data files yet;
+                                                # P105/P106 libraries recorded as submitted to HTSF
+flask --app app demo-submit                     # those submissions, for a database seeded before them
 flask --app app seed-demo                       # also data files and sequencing QC
 ```
 

@@ -1,5 +1,6 @@
-{% extends "base.html" %}{% block title %}Import QC · IGI LIMS{% endblock %}{% block content %}
-<h1>Import QC</h1>
+{% extends "base.html" %}{% block title %}QC · Import instrument results{% endblock %}{% block content %}
+<p class="small"><a href="{{ url_for('qc.samples') }}">← QC · Sample QC</a></p>
+<h1>Import instrument results</h1>
 <div class="card">
 <p>Upload one export file from an instrument. The file is kept with the tubes it describes, and each value you confirm is written to the tube with a link back to the file.</p>
 <form method="post" enctype="multipart/form-data">

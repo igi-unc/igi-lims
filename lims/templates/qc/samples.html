@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}QC · Sample QC{% endblock %}
+{% block content %}
+<div class="card">
+<h1>QC</h1>
+{% set active = 'samples' %}{% include "qc/_tabs.html" %}
+<div class="pd-head">
+  <h2>Sample QC</h2>
+  <span class="muted small">Instrument results on tubes: Qubit, NanoDrop, TapeStation and Countess exports brought in with Import.</span>
+  {% if g.user.role in ('admin', 'user') %}<a class="btn" href="{{ url_for('qc.upload') }}">Import instrument results</a>{% endif %}
+</div>
+<form method="get" class="sq-filters" role="group" aria-label="Filters">
+  <label>Participant <select name="participant" onchange="this.form.submit()"><option value="">all</option>{% for p in d.participants %}<option{% if p == d.participant %} selected{% endif %}>{{ p }}</option>{% endfor %}</select></label>
+  <label>Material <select name="material" onchange="this.form.submit()"><option value="">all</option>{% for m in d.materials %}<option{% if m == d.material %} selected{% endif %}>{{ m }}</option>{% endfor %}</select></label>
+  <noscript><button type="submit" class="small">Filter</button></noscript>
+</form>
+{% if d.rows %}
+<div class="tiles">
+  <div class="tile"><div class="n">{{ d.tiles.tubes }}</div><div class="muted small">tubes with results</div></div>
+  <div class="tile"><div class="n">{{ d.tiles.participants }}</div><div class="muted small">participants</div></div>
+</div>
+<div class="table-scroll">
+<table class="compact">
+<thead><tr><th>Tube</th><th>Participant</th><th>Material</th>{% for k, h in d.columns %}<th class="num">{{ h }}</th>{% endfor %}<th>Method</th><th>Updated</th></tr></thead>
+<tbody>
+{% for r in d.rows %}
+<tr>
+  <td><a href="{{ url_for('samples.detail', sample_id=r.sample_id) }}"><code>{{ r.lims_number }}</code></a></td>
+  <td><a href="{{ url_for('participants.detail', participant_id=r.participant) }}">{{ r.participant }}</a></td>
+  <td>{{ r.fraction }}·{{ r.material }}</td>
+  {% for c in r.cells %}<td class="num">{{ c }}</td>{% endfor %}
+  <td class="small">{{ r.methods }}</td>
+  <td class="small">{{ r.updated[:10] }}</td>
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% else %}<p class="muted">No instrument results{% if d.participant or d.material %} for this filter{% endif %} yet.{% if g.user.role in ('admin', 'user') %} Bring in an export with <a href="{{ url_for('qc.upload') }}">Import instrument results</a>.{% endif %}</p>{% endif %}
+</div>
+{% endblock %}
