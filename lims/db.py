@@ -273,7 +273,8 @@ ADDED_COLUMNS = [("account", "slack_user_id", "TEXT"), ("data_file", "library_id
                  ("workflow_run", "fresh", "INTEGER NOT NULL DEFAULT 0"),
                  ("participant", "hla_class_ii_alleles", "TEXT"), ("participant", "sex", "TEXT"),
                  ("participant", "sex_source", "TEXT"), ("participant", "tumor_type", "TEXT"),
-                 ("participant", "oncotree_code", "TEXT")]
+                 ("participant", "oncotree_code", "TEXT"),
+                 ("library", "topup_of", "INTEGER REFERENCES library(id)")]
 
 
 def _add_columns(conn):

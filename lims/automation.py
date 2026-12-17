@@ -437,7 +437,7 @@ def put_proposals(conn, delivery_id, body):
         if not isinstance(p, dict):
             problems.append(f"{q} must be an object")
             continue
-        extra = set(p) - {"files", "lims_number", "library_type", "output_id", "evidence", "library_id"}
+        extra = set(p) - {"files", "lims_number", "library_type", "output_id", "evidence", "library_id", "topup_of"}
         missing = {"files", "lims_number", "library_type", "evidence"} - set(p)
         if extra or missing:
             problems.append(f"{q}: " + "; ".join(filter(None, ["unknown " + ", ".join(sorted(extra)) if extra else "",
@@ -476,6 +476,13 @@ def put_proposals(conn, delivery_id, body):
             problems.append(f"{q}.library_type is not a library type")
         if p.get("output_id") is not None and not _is("output_id", p["output_id"]):
             problems.append(f"{q}.output_id must look like SQ00012")
+        if p.get("topup_of") is not None:
+            ref = p["topup_of"]
+            root = _row(conn, "SELECT * FROM library WHERE id=?", (ref,)) if isinstance(ref, int) and not isinstance(ref, bool) else None
+            if root is None or root["state"] not in HAS_DATA or target is not None:
+                problems.append(f"{q}.topup_of must be the id of a library whose data has arrived, without library_id")
+            else:
+                p = dict(p, _root=_library_row(conn, root_id(root)))
         if p["evidence"] not in EVIDENCE:
             problems.append(f"{q}.evidence must be one of " + ", ".join(EVIDENCE))
         resolved.append((p, tube, target))
@@ -488,6 +495,11 @@ def put_proposals(conn, delivery_id, body):
             conn.execute("UPDATE library SET state='proposed', delivery_id=?, evidence=?, state_changed_at=? WHERE id=?",
                          (d["id"], p["evidence"], now(), target["id"]))
             lid = target["id"]
+        elif p.get("_root") is not None:                   # more data for a library that has some: a top-up
+            root = p["_root"]
+            lid = conn.execute("INSERT INTO library(delivery_id, sample_id, library_type, evidence, state, topup_of) "
+                               "VALUES (?,?,?,?,'proposed',?)",
+                               (d["id"], root["sample_id"], root["library_type"], p["evidence"], root["id"])).lastrowid
         else:
             lid = conn.execute("INSERT INTO library(delivery_id, sample_id, library_type, output_id, evidence, state) "
                                "VALUES (?,?,?,?,?,'proposed')",
@@ -548,12 +560,58 @@ def qc_results(conn, lib):
     return qc, ident
 
 
+_NUMBER = re.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?")
+_WORST = {"fail": 3, "warn": 2, "pass": 1}
+
+
+def _number(text):
+    m = _NUMBER.search(text or "")
+    return float(m.group(0).replace(",", "")) if m else None
+
+
+def _siblings(conn, lib):
+    """The library's other sequencing data that arrived (the original and its top-ups), not withdrawn."""
+    root = root_id(lib)
+    return conn.execute("SELECT * FROM library WHERE (id=? OR topup_of=?) AND id<>? AND state IN (%s) ORDER BY id"
+                        % ",".join("?" * len(HAS_DATA)), (root, root, lib["id"]) + HAS_DATA).fetchall()
+
+
+def library_qc_status(conn, lib):
+    """(status, note): the data's newest QC status, with depth and coverage (CUMULATIVE_CHECKS) judged on all of
+    the library's data together. A top-up exists to raise them, so data that is too shallow alone passes when the
+    library's total meets the threshold. note says when the total decided it."""
+    qc, _ = qc_results(conn, lib)
+    sibs = _siblings(conn, lib) if lib["sample_id"] else []
+    if qc["status"] in (None, "pass") or not sibs:
+        return qc["status"], None
+    q = _row(conn, "SELECT id FROM seq_qc WHERE sample_id=? AND library_name=? ORDER BY recorded_at DESC, id DESC LIMIT 1",
+             (lib["sample_id"], f"L{lib['id']}"))
+    others = [(s, _cumulative_checks(conn, s)) for s in sibs]
+    worst, notes = "pass", []
+    for c in conn.execute("SELECT check_name, status, observed, expected FROM seq_qc_check WHERE qc_id=?", (q["id"],)):
+        st = (c["status"] or "").lower()
+        if c["check_name"] in CUMULATIVE_CHECKS and st in ("warn", "fail"):
+            mine, need = _number(c["observed"]), _number(c["expected"])
+            more = [(lib_name(s), _number(ch.get(c["check_name"], {}).get("observed"))) for s, ch in others]
+            more = [(n, v) for n, v in more if v is not None]
+            if mine is not None and need is not None and more and mine + sum(v for _, v in more) >= need:
+                st = "pass"
+                notes.append(f"{c['check_name']}: {mine + sum(v for _, v in more):,.0f} with " + ", ".join(n for n, _ in more))
+        if _WORST.get(st, 0) > _WORST[worst]:
+            worst = st
+    if not notes:
+        return qc["status"], None
+    return worst, "library total: " + "; ".join(notes)
+
+
 def gate_status(conn, lib):
-    """(qc ok, identity ok) counting bypasses. A bypass never changes the recorded result."""
-    qc, ident = qc_results(conn, lib)
+    """(qc ok, identity ok) counting bypasses and the library's other data (library_qc_status). A bypass never
+    changes the recorded result."""
+    _, ident = qc_results(conn, lib)
+    status, _ = library_qc_status(conn, lib)
     gates = {b["gate"] for b in _library_bypasses(conn, lib["id"])}
     g = gate_config()
-    qc_ok = qc["status"] in g["qc_pass_statuses"] or "qc_status" in gates
+    qc_ok = status in g["qc_pass_statuses"] or "qc_status" in gates
     id_ok = ident["status"] in list(g["identity_pass_statuses"]) + ["NA"] or "same_person" in gates
     return qc_ok, id_ok
 
@@ -570,6 +628,28 @@ def _submitted_tube(conn, lib):
     if lib["made_by"] == "facility" and s["parent_id"]:
         s = _row(conn, "SELECT serial, parent_id FROM sample WHERE sample_id=?", (s["parent_id"],))
     return format_serial(s["serial"])
+
+
+# Checks whose numbers add up across a library's sequencing data: a top-up exists to raise them.
+CUMULATIVE_CHECKS = ("reads.depth", "reads.coverage")
+
+
+def root_id(lib):
+    """The library a row of sequencing data belongs to: the first data of that library (a top-up names it)."""
+    return lib["topup_of"] or lib["id"]
+
+
+def _cumulative_checks(conn, lib):
+    """{check: {status, observed, expected}} from the library's newest QC result, for CUMULATIVE_CHECKS."""
+    if not lib["sample_id"]:
+        return {}
+    q = _row(conn, "SELECT id FROM seq_qc WHERE sample_id=? AND library_name=? ORDER BY recorded_at DESC, id DESC LIMIT 1",
+             (lib["sample_id"], f"L{lib['id']}"))
+    if q is None:
+        return {}
+    return {c["check_name"]: {"status": c["status"], "observed": c["observed"], "expected": c["expected"]}
+            for c in conn.execute("SELECT check_name, status, observed, expected FROM seq_qc_check WHERE qc_id=? AND "
+                                  "check_name IN (%s)" % ",".join("?" * len(CUMULATIVE_CHECKS)), (q["id"],) + CUMULATIVE_CHECKS)}
 
 
 def library_dict(conn, lib):
@@ -589,7 +669,10 @@ def library_dict(conn, lib):
             "state": lib["state"], "state_changed_at": lib["state_changed_at"], "confirmed_by": lib["confirmed_by"],
             "confirmed_at": lib["confirmed_at"], "qc": qc, "identity": ident,
             "bypasses": [_bypass_dict(b) for b in _library_bypasses(conn, lib["id"])], "file_count": n,
-            "association_disagreement": bool(lib["association_disagreement"]), "flagged_runs": flagged}
+            "association_disagreement": bool(lib["association_disagreement"]), "flagged_runs": flagged,
+            "library": fmt("lib", root_id(lib)), "topup_of": lib["topup_of"],
+            "library_qc": dict(zip(("status", "note"), library_qc_status(conn, lib))),
+            "cumulative_checks": _cumulative_checks(conn, lib)}
 
 
 def list_libraries(conn, states):
@@ -607,7 +690,7 @@ def participant_libraries(conn, participant_id):
             conn, "SELECT 1 FROM participant WHERE participant_id=? AND deleted_at IS NULL", (participant_id,)) is None:
         raise NotFound("no such participant")
     libs = conn.execute("SELECT l.* FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE s.participant_id=? "
-                        "AND l.state <> 'proposed' ORDER BY l.id", (participant_id,)).fetchall()
+                        "AND l.state <> 'proposed' ORDER BY COALESCE(l.topup_of, l.id), l.id", (participant_id,)).fetchall()
     pending = _row(conn, "SELECT count(*) AS n FROM library l JOIN sample s ON s.sample_id = l.sample_id "
                          "JOIN delivery d ON d.id = l.delivery_id WHERE s.participant_id=? AND l.state='proposed' "
                          "AND d.state <> 'associated'", (participant_id,))["n"]
@@ -678,7 +761,22 @@ def set_library_state(conn, library_id, body):
             raise Conflict("the recorded QC and same-person results do not make this library eligible "
                            f"(QC {'ok' if qc_ok else 'not passed'}, same-person {'ok' if id_ok else 'not passed'})")
     _move_library(conn, lib, state, WORKER, extra_after={k: body[k] for k in ("run_id", "reason_code") if body.get(k)})
+    if state in ("eligible", "blocked"):
+        _recheck_siblings(conn, lib, body.get("run_id"))
     return library_dict(conn, _library_row(conn, library_id))
+
+
+def _recheck_siblings(conn, lib, run_id):
+    """New data of a library can lift its other data over the depth threshold: blocked data whose gate now passes
+    become eligible (the worker made the move, the audit says why)."""
+    for s in _siblings(conn, lib):
+        if s["state"] != "blocked":
+            continue
+        qc_ok, id_ok = gate_status(conn, s)
+        if qc_ok and id_ok:
+            _, note = library_qc_status(conn, s)
+            _move_library(conn, s, "eligible", WORKER, reason=note or "the library's other data passed",
+                          extra_after={"run_id": run_id, "reason_code": "qc_pass", "via": lib_name(lib)})
 
 
 # ------------------------------------------------------------------ runs
@@ -1260,11 +1358,41 @@ def _lib_record(conn, tube, lt, user, facility, note):
     return made[0], "facility"
 
 
+HAS_DATA = ("confirmed", "qc_running", "eligible", "blocked")
+
+
+def _library_by_ref(conn, ref):
+    """A library row from its output ID (SQ00012), lib-000012 (the library's first data), or its numeric id."""
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        return _row(conn, "SELECT * FROM library WHERE id=?", (ref,))
+    ref = str(ref or "").strip()
+    if _is("output_id", ref):
+        return _row(conn, "SELECT * FROM library WHERE output_id=? AND state <> 'proposed'", (ref,))
+    try:
+        return _row(conn, "SELECT * FROM library WHERE id=?", (parse("lib", ref),))
+    except NotFound:
+        return None
+
+
+def topup_target(conn, ref, q="the top-up"):
+    """The first data of the library a top-up adds to, or Invalid. Only a library whose data has arrived can be topped
+    up; a withdrawn one cannot."""
+    lib = _library_by_ref(conn, ref)
+    if lib is None:
+        raise Invalid([f"{q}: {ref!r} names no library (give its output ID, e.g. SQ00012, or lib-000012)"])
+    root = _library_row(conn, root_id(lib))
+    if root["state"] not in HAS_DATA:
+        raise Invalid([f"{q}: {lib_name(root)} is {root['state']}; only a library whose data arrived can be topped up"])
+    return root
+
+
 def submit_libraries(conn, user, facility, libraries, submission=None, custody=True):
     """Record tubes sent for sequencing (decision W3). `libraries`: [{lims_number, library_type, reason?,
-    facility_library_name?}]. lims_number is the tube handed over: a LIB tube (made in-house) or the tube the facility
-    makes the library from. Each library gets a LIB record, an output ID and state submitted. A tube that does not suit
-    the type (what it was made from, tumor or normal) needs a reason. Returns the libraries."""
+    facility_library_name?}] or, to sequence a library again, [{topup_of: SQ00012 or lib-000012}]. lims_number is the
+    tube handed over: a LIB tube (made in-house) or the tube the facility makes the library from. Each library gets a
+    LIB record, an output ID and state submitted; a top-up gets only a new output ID, for the same LIB record and
+    type. A tube that does not suit the type (what it was made from, tumor or normal) needs a reason. Returns the
+    libraries."""
     facility = (facility or "").strip()
     problems = []
     if not facility or len(facility) > 64:
@@ -1280,6 +1408,18 @@ def submit_libraries(conn, user, facility, libraries, submission=None, custody=T
         q = f"library {i + 1}"
         if not isinstance(lib, dict):
             problems.append(f"{q} must be an object")
+            continue
+        if lib.get("topup_of") is not None:
+            extra = set(lib) - {"topup_of", "facility_library_name"}
+            if extra:
+                problems.append(f"{q}: a top-up names only topup_of (not {', '.join(sorted(extra))})")
+                continue
+            try:
+                root = topup_target(conn, lib["topup_of"], q)
+            except Invalid as e:
+                problems += e.problems
+                continue
+            plan.append(("topup", root, None, None, (lib.get("facility_library_name") or "").strip() or None))
             continue
         ln = str(lib.get("lims_number") or "").strip()
         tube = _tube_by_number(conn, ln.zfill(6)) if ln.isdigit() and len(ln) <= 6 else None
@@ -1303,6 +1443,21 @@ def submit_libraries(conn, user, facility, libraries, submission=None, custody=T
         raise Invalid(problems)
     stamp, out, handed = now(), [], {}
     for tube, lt, why, reason, name in plan:
+        if tube == "topup":
+            root = lt
+            oid = _next_output_id(conn)
+            lid = conn.execute(
+                "INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, made_by, facility, "
+                "submission_code, facility_library_name, submitted_by, submitted_at, topup_of) "
+                "VALUES (?,?,?,'submitted',?,?,?,?,?,?,?,?)",
+                (root["sample_id"], root["library_type"], oid, stamp, root["made_by"], facility, submission, name, user,
+                 stamp, root["id"])).lastrowid
+            _audit(conn, "library", lid, "submit", user, after={"state": "submitted", "topup_of": lib_name(root),
+                                                               "output_id": oid, "facility": facility, "submission": submission})
+            if root["made_by"] == "igi":                # an in-house LIB tube goes back to the facility
+                handed.setdefault(root["sample_id"], []).append(f"top-up of {lib_name(root)} ({oid})")
+            out.append(lid)
+            continue
         note = f"Submission {submission}." if submission else ""
         lib_sid, made_by = _lib_record(conn, tube, lt, user, facility, note)
         oid = _next_output_id(conn)
@@ -1387,7 +1542,10 @@ def _association_doubts(lt, paths, exact_elsewhere):
 
 def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=None):
     """A person's confirmation of a whole delivery: which library each group of reads files belongs to.
-    `libraries`: [{library_id?, files: [incoming_path], lims_number?, library_type?, output_id?, reason?}].
+    `libraries`: [{library_id?, files: [incoming_path], lims_number?, library_type?, output_id?, topup_of?, reason?}].
+    topup_of (SQ00012 or lib-000012) says the files are more data from a library that already has some: the LIMS issues
+    a new output ID for the same LIB record and type. The worker proposes that when the files carry an output ID whose
+    data already arrived.
     A library_id of a submitted library (proposed here or still waiting) keeps its LIB record, type and output ID.
     Without one, or for the worker's proposal of a new library, lims_number and library_type say what it is: the LIMS
     records the LIB (decision W5) and issues an output ID; a tube that does not suit the type needs a reason.
@@ -1437,6 +1595,23 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
         reason = (lib.get("reason") or "").strip()
         elsewhere = {f"{exact[files[p]['library_id']]['output_id'] or fmt('lib', files[p]['library_id'])}" for p in fl
                      if p in files and files[p]["library_id"] in exact and (row is None or files[p]["library_id"] != row["id"])}
+        topup_ref = lib.get("topup_of")
+        if topup_ref is None and row is not None and row["topup_of"] and not row["submitted_at"] and not ln and not ltype:
+            topup_ref = row["topup_of"]                       # the worker's proposal, confirmed as it stands
+        if topup_ref is not None and not (row is not None and row["submitted_at"]):
+            try:
+                root = topup_target(conn, topup_ref, q)
+            except Invalid as e:
+                problems += e.problems
+                continue
+            lt = types.get(root["library_type"])
+            doubts = _association_doubts(lt, fl, elsewhere) if lt is not None else []
+            if doubts and not reason:
+                problems.append(f"{q} (top-up of {lib_name(root)}): " + "; ".join(doubts) + ". Check the rows, or give a "
+                                "reason to confirm it anyway")
+            plan.append({"files": fl, "row": row, "submitted": False, "topup": root, "lt": lt, "oid": None, "why": [],
+                         "reason": reason, "doubts": doubts})
+            continue
         if row is not None and row["submitted_at"]:            # a submitted library: fixed tube, type and output ID
             problems += [f"{q}: {x}" for x in _matches_submitted(conn, row, ln, ltype)]
             doubts = _association_doubts(types.get(row["library_type"]), fl, elsewhere)
@@ -1505,6 +1680,21 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
             _audit(conn, "library", lid, "confirm", user, before={"state": lib["state"]},
                    after={"state": "confirmed", "delivery": fmt("d", d["id"]), **({"doubts": p["doubts"]} if p["doubts"] else {})},
                    reason=p["reason"] or None)
+        elif p.get("topup"):
+            root, lt = p["topup"], p["lt"]
+            lib_sid, oid = root["sample_id"], _next_output_id(conn)
+            vals = (lib_sid, lt["code"], oid, stamp, root["made_by"], d["vendor_code"], user, stamp, root["id"])
+            if p["row"] is not None:
+                lid = p["row"]["id"]
+                conn.execute("UPDATE library SET sample_id=?, library_type=?, output_id=?, state='confirmed', state_changed_at=?, "
+                             "made_by=?, facility=?, confirmed_by=?, confirmed_at=?, topup_of=? WHERE id=?", vals + (lid,))
+            else:
+                lid = conn.execute("INSERT INTO library(sample_id, library_type, output_id, state, state_changed_at, made_by, "
+                                   "facility, confirmed_by, confirmed_at, topup_of, delivery_id) "
+                                   "VALUES (?,?,?,'confirmed',?,?,?,?,?,?,?)", vals + (d["id"],)).lastrowid
+            _audit(conn, "library", lid, "confirm", user,
+                   after={"state": "confirmed", "topup_of": lib_name(root), "output_id": oid, "submitted": False,
+                          **({"doubts": p["doubts"]} if p["doubts"] else {})}, reason=p["reason"] or None)
         else:
             lt, tube = p["lt"], p["tube"]
             lib_sid, made_by = _lib_record(conn, tube, lt, user, d["vendor_code"], f"Found in delivery {fmt('d', d['id'])}.")
@@ -1540,7 +1730,8 @@ def confirm_delivery(conn, delivery_id, user, libraries, ignored=(), proposals=N
                    after={"library_id": lid, "delivery": fmt("d", d["id"]), "md5": f["computed_md5"]})
         done.append(lid)
         part = _participant_of(conn, lib_sid)
-        dup = _row(conn, "SELECT count(*) AS n FROM library l JOIN sample s ON s.sample_id = l.sample_id WHERE "
+        dup = _row(conn, "SELECT count(DISTINCT COALESCE(l.topup_of, l.id)) AS n FROM library l JOIN sample s "
+                         "ON s.sample_id = l.sample_id WHERE "
                          "s.participant_id=? AND l.library_type=? AND l.state NOT IN ('submitted','proposed','withdrawn')",
                    (part, lt["code"]))["n"]
         if dup > 1:
@@ -1793,17 +1984,12 @@ def launch_run(conn, user, participant, workflow, reason=None, library_ids=None,
         missing = set(library_ids) - {l["id"] for l in chosen}
         if missing:
             raise Invalid("not usable for this workflow: " + ", ".join(_names(conn, sorted(missing))))
-        libs = chosen
+        roots = {root_id(l) for l in chosen}
+        libs = [l for l in libs if root_id(l) in roots]       # a library's data go together: its top-ups too
     libs = _required_only(wfs[workflow], libs, library_ids)
     if not libs:
         raise Invalid(f"{participant} has no {' or '.join(states)} libraries")
-    by_type = {}
-    for l in libs:
-        by_type.setdefault(l["library_type"], []).append(l["id"])
-    dups = {t: ids for t, ids in by_type.items() if len(ids) > 1}
-    if dups:
-        raise Invalid("choose one library per type: " + "; ".join(f"{t}: " + ", ".join(_names(conn, ids))
-                                                                   for t, ids in sorted(dups.items())))
+    _one_library_per_type(conn, libs)
     ids = [l["id"] for l in libs]
     wf = wfs[workflow]
     prev = _row(conn, "SELECT id FROM workflow_run WHERE participant_id=? AND workflow=? ORDER BY id DESC LIMIT 1",
@@ -1848,6 +2034,19 @@ def _required_only(wf, libs, library_ids=None):
     return libs
 
 
+def _one_library_per_type(conn, libs):
+    """A run takes one library of each type, with all of that library's data (its top-ups). Invalid when two libraries
+    of one type are usable."""
+    by_type = {}
+    for l in libs:
+        by_type.setdefault(l["library_type"], {}).setdefault(root_id(l), []).append(l["id"])
+    dups = {t: roots for t, roots in by_type.items() if len(roots) > 1}
+    if dups:
+        raise Invalid(["choose one library per type: " + "; ".join(
+            f"{t}: " + ", ".join(f"{fmt('lib', r)} ({', '.join(_names(conn, ids))})" for r, ids in sorted(roots.items()))
+            for t, roots in sorted(dups.items()))])
+
+
 def launchable(conn, participant):
     """[{workflow, version, runner, ready, why, libraries}] for the workflows a person starts (not QC): whether the
     participant's eligible libraries meet each one's requirements, for the participant page."""
@@ -1862,13 +2061,7 @@ def launchable(conn, participant):
                               (participant, name)) is not None}
         try:
             chosen = _required_only(wf, libs)
-            types = {}
-            for l in chosen:
-                types.setdefault(l["library_type"], []).append(l["id"])
-            dups = {t: ids for t, ids in types.items() if len(ids) > 1}
-            if dups:
-                raise Invalid(["choose one library per type: " + "; ".join(
-                    f"{t}: " + ", ".join(_names(conn, ids)) for t, ids in sorted(dups.items()))])
+            _one_library_per_type(conn, chosen)
             if not chosen:
                 raise Invalid(["no eligible libraries"])
             item["libraries"] = [{"library_id": l["id"], "library_type": l["library_type"], "output_id": l["output_id"]}
