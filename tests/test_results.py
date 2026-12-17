@@ -114,3 +114,19 @@ def test_menu_order(app, client):
     tools = re.search(r'<nav class="tools">(.*?)</nav>', page, re.S).group(1)
     assert re.findall(r">([A-Za-z ]+)</a>", tools) == ["Audit", "Print queue"] and tools.count("nav-sep") == 2
     assert page.index('class="tools"') < page.index('class="jump"')        # left of the search box
+
+
+def test_pvacview_links_open_an_immunonx_runs_candidates(app):
+    from lims.dashboard import pvacview_links
+    uri = "gs://example-results/P101/immunonx/wrk-000007/"
+    with app.app_context():
+        app.config["PVACVIEW_URL"] = None
+        assert pvacview_links("immunonx", "succeeded", uri) is None                  # no pVACview service
+        app.config["PVACVIEW_URL"] = "http://localhost:8081/"
+        assert pvacview_links("immunonx", "succeeded", uri) == {
+            "class_i": "http://localhost:8081/?run=P101/immunonx/wrk-000007",
+            "class_ii": "http://localhost:8081/?run=P101/immunonx/wrk-000007&class=II"}
+        assert pvacview_links("qc", "succeeded", "gs://example-results/P101/qc/wrk-000008/") is None
+        assert pvacview_links("immunonx", "running", uri) is None
+        assert pvacview_links("immunonx", "succeeded", None) is None
+        app.config["PVACVIEW_URL"] = None

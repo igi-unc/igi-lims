@@ -6,6 +6,7 @@ import json
 
 from flask import current_app
 import re
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
 from . import automation as A
@@ -160,9 +161,27 @@ def run_page(conn, rid, now=None):
                  "fresh": bool(r["fresh"]),
                  "group": (json.loads(r["params_json"] or "{}") or {}).get("group"),
                  "summary": _summary_head(conn, r["id"]),
+                 "pvacview": pvacview_links(view["workflow"], r["state"], r["results_uri"]),
                  "cancellable": r["state"] in ("queued", "running") and not r["cancel_requested"],
                  "retryable": r["state"] in ("failed", "cancelled") and attempts[-1]["attempt"] == r["attempt"]})
     return view
+
+
+PVACVIEW_WORKFLOWS = {"immunonx"}   # runs whose results hold a pVACseq/ folder pVACview can open
+
+
+def pvacview_links(workflow, state, results_uri):
+    """Links that open a run's pVACseq candidates in pVACview (igi-automaton services/pvacview), class I and II,
+    or None: only for a succeeded run of a workflow with pVACseq output, and only where a pVACview service is set
+    (config PVACVIEW_URL, from LIMS_PVACVIEW_URL). The service reads the results bucket itself, so the link names the
+    run's folder in it, <participant>/<workflow>/<run id>."""
+    base = current_app.config.get("PVACVIEW_URL")
+    m = re.fullmatch(r"gs://[a-z0-9][a-z0-9._-]*[a-z0-9]/([A-Za-z0-9._/-]+?)/?", results_uri or "")
+    if not base or workflow not in PVACVIEW_WORKFLOWS or state != "succeeded" or not m:
+        return None
+    run = quote(m.group(1), safe="/")
+    base = base.rstrip("/")
+    return {"class_i": f"{base}/?run={run}", "class_ii": f"{base}/?run={run}&class=II"}
 
 
 def _summary_head(conn, run_id):

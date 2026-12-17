@@ -126,6 +126,8 @@ STORAGE_EMULATOR_HOST = os.environ.get("STORAGE_EMULATOR_HOST") or None
 # Cloud Storage with the service's own identity, or a local directory holding <bucket>/<path> copies (tests).
 # Unset: the run page has no live view.
 RUN_FILES = os.environ.get("LIMS_RUN_FILES") or None
+# pVACview as a service (igi-automaton services/pvacview): run pages of ImmunoNX runs link to it. Unset: no links.
+PVACVIEW_URL = os.environ.get("LIMS_PVACVIEW_URL") or None
 
 # Public demonstration instance: credentials shown on the login page, data rebuilt by
 # `flask demo-reset` or the /cron/demo-reset endpoint (Vercel cron with CRON_SECRET).

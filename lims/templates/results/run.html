@@ -6,6 +6,9 @@
   · libraries {% for x in r.inputs %}{{ x.label }}{% if x.tag %} ({{ x.tag }}){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
   {% if r.results_url %} · <a href="{{ r.results_url }}" target="_blank" rel="noopener">all result files</a>{% endif %}
   {% if s %} · summary by {{ s.summarizer }}, {{ s.updated[:16]|replace('T', ' ') }}{% endif %}</p>
+{% if r.pvacview %}<p class="pvacview">Browse the neoantigen candidates in pVACview:
+  <a class="btn secondary" href="{{ r.pvacview.class_i }}" target="_blank" rel="noopener">Class I</a>
+  <a class="btn secondary" href="{{ r.pvacview.class_ii }}" target="_blank" rel="noopener">Class II</a></p>{% endif %}
 {% if s %}{{ summary(s) }}{% elif r.state == 'succeeded' %}<div class="card muted">No summary yet. The worker summarizes a run a few minutes after it succeeds, if its workflow has a summarizer.</div>
 {% else %}<div class="card muted">This run has not succeeded, so it has no results.</div>{% endif %}
 {% endblock %}
