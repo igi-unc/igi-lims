@@ -558,3 +558,14 @@ CREATE TABLE IF NOT EXISTS analysis_group_member (
     library_id  INTEGER NOT NULL REFERENCES library(id),   -- the library's first data; its top-ups go with it
     PRIMARY KEY (group_id, library_id)
 );
+
+-- A succeeded run's summary (build spec, Results): what the worker's summarizer for the run's workflow read from
+-- its result files, in the contract's RunSummary shape. Derived data, replaced when the summarizer's version
+-- changes; the LIMS draws it and never parses workflow files itself.
+CREATE TABLE IF NOT EXISTS run_summary (
+    run_id        INTEGER PRIMARY KEY REFERENCES workflow_run(id),
+    summarizer    TEXT NOT NULL,                    -- e.g. immunonx/1
+    status        TEXT NOT NULL CHECK (status IN ('ok','partial','failed')),
+    summary_json  TEXT NOT NULL,
+    updated       TEXT NOT NULL
+);

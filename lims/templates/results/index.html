@@ -1,0 +1,18 @@
+{% extends "base.html" %}{% from "results/_summary.html" import headline %}{% block title %}Results · IGI LIMS{% endblock %}{% block content %}
+<h1>Results</h1>
+<p class="muted small">Each workflow's own summary of a finished run: what to read first, with links to its files. Files open in the Cloud Console and need your own access to the results bucket.</p>
+<form class="filters" method="get">
+  <label>Participant <select name="participant" onchange="this.form.submit()"><option value="">all</option>{% for p in participants %}<option{% if p == participant %} selected{% endif %}>{{ p }}</option>{% endfor %}</select></label>
+  <label>Workflow <select name="workflow" onchange="this.form.submit()"><option value="">all</option>{% for w in workflows %}<option{% if w == workflow %} selected{% endif %}>{{ w }}</option>{% endfor %}</select></label>
+  <noscript><button type="submit" class="small">Show</button></noscript>
+</form>
+{% if not rows %}<div class="card muted">No summarized runs{% if participant or workflow %} match{% else %} yet: a run is summarized a few minutes after it succeeds, for workflows that have a summarizer{% endif %}.</div>{% endif %}
+{% for x in rows %}
+<div class="card result-row">
+  <h2><a href="{{ url_for('results.run', run_id=x.run_id) }}">{{ x.participant }} · {{ x.workflow }}{% if x.group %} · {{ x.group }}{% endif %}</a>
+    <span class="muted small"><code>{{ x.run_id }}</code> · {{ x.version }}{% if x.ended %} · finished {{ x.ended[:16]|replace('T', ' ') }}{% endif %}</span>
+    {% if x.status != 'ok' %}<span class="tag {{ 'warn' if x.status == 'failed' else '' }}">{{ 'no summary' if x.status == 'failed' else 'partial' }}</span>{% endif %}</h2>
+  {% if x.headline %}{{ headline(x.headline) }}{% endif %}
+</div>
+{% endfor %}
+{% endblock %}

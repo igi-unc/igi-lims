@@ -142,6 +142,13 @@ def patch_run(conn, rid):
     return jsonify(A.update_run(conn, A.parse("r", rid), _body()))
 
 
+@bp.route("/runs/<rid>/summary", methods=("PUT",))
+@worker_token
+def put_run_summary(conn, rid):
+    from .. import results
+    return jsonify(results.put(conn, A.parse("r", rid), _body()))
+
+
 @bp.route("/tasks", methods=("POST",))
 @worker_token
 def open_task(conn):

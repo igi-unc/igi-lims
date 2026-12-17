@@ -1,0 +1,11 @@
+{% extends "base.html" %}{% from "results/_summary.html" import summary %}{% block title %}{{ r.participant }} {{ r.workflow }} results · IGI LIMS{% endblock %}{% block content %}
+<h1>{{ r.participant }} · {{ r.workflow }} results{% if r.group %} <span class="muted">· {{ r.group }}</span>{% endif %}
+  <a class="btn secondary" href="{{ url_for('results.index') }}">Results</a>
+  <a class="btn secondary" href="{{ url_for('analysis.run', run_id=r.run_id) }}">Run details</a></h1>
+<p class="muted small">Run <code>{{ r.run_id }}</code> · {{ r.workflow }} {{ r.version }}{% if r.ended %} · finished {{ r.ended[:16]|replace('T', ' ') }}{% endif %}
+  · libraries {% for x in r.inputs %}{{ x.label }}{% if x.tag %} ({{ x.tag }}){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+  {% if r.results_url %} · <a href="{{ r.results_url }}" target="_blank" rel="noopener">all result files</a>{% endif %}
+  {% if s %} · summary by {{ s.summarizer }}, {{ s.updated[:16]|replace('T', ' ') }}{% endif %}</p>
+{% if s %}{{ summary(s) }}{% elif r.state == 'succeeded' %}<div class="card muted">No summary yet. The worker summarizes a run a few minutes after it succeeds, if its workflow has a summarizer.</div>
+{% else %}<div class="card muted">This run has not succeeded, so it has no results.</div>{% endif %}
+{% endblock %}
