@@ -15,6 +15,7 @@ engine is listed in ``_pg_sql`` below; keep new SQL within that dialect.
 """
 import json
 import os
+import threading
 import re
 import sqlite3
 import click
@@ -154,26 +155,32 @@ class SqliteConnection(sqlite3.Connection):
 
 
 _pool = None
+_pool_lock = threading.Lock()
 
 
 def _pg_pool(url):
+    """One pool per process. The lock matters: a burst of requests on a fresh instance (a page's scripts and styles)
+    would otherwise make a pool per thread, and connections went back to the wrong one."""
     global _pool
-    if _pool is None or _pool.conninfo != url:
-        from psycopg_pool import ConnectionPool
-        kwargs = {"prepare_threshold": None}          # pgbouncer/Supabase transaction pooling cannot use prepared statements
-        if "sslmode=" not in url and "host=/" not in url and "localhost" not in url and "127.0.0.1" not in url:
-            kwargs["sslmode"] = "require"
-        _pool = ConnectionPool(url, min_size=0, max_size=int(os.environ.get("LIMS_PG_POOL", "2")),
-                               kwargs=kwargs, open=True)
-    return _pool
+    with _pool_lock:
+        if _pool is None or _pool.conninfo != url:
+            from psycopg_pool import ConnectionPool
+            kwargs = {"prepare_threshold": None}      # pgbouncer/Supabase transaction pooling cannot use prepared statements
+            if "sslmode=" not in url and "host=/" not in url and "localhost" not in url and "127.0.0.1" not in url:
+                kwargs["sslmode"] = "require"
+            _pool = ConnectionPool(url, min_size=0, max_size=int(os.environ.get("LIMS_PG_POOL", "2")),
+                                   kwargs=kwargs, open=True)
+        return _pool
 
 
 def get_db():
     if "db" not in g:
         url = current_app.config.get("DATABASE_URL")
         if url:
-            raw = _pg_pool(url).getconn()
+            pool = _pg_pool(url)
+            raw = pool.getconn()
             g.db = PgConnection(raw)
+            g.db_pool = pool                          # the connection goes back to the pool it came from
         else:
             path = current_app.config["DATABASE"]
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -188,13 +195,14 @@ def get_db():
 
 def close_db(e=None):
     conn = g.pop("db", None)
+    pool = g.pop("db_pool", None)
     if conn is None:
         return
     if isinstance(conn, PgConnection):
         try:
             conn.raw.rollback()
         finally:
-            _pool.putconn(conn.raw)
+            (pool or _pool).putconn(conn.raw)
     else:
         conn.close()
 
