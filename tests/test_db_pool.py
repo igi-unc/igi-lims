@@ -18,7 +18,7 @@ def test_threads_starting_together_share_one_pool(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "psycopg_pool", types.SimpleNamespace(ConnectionPool=SlowPool))
     monkeypatch.setattr(db, "_pool", None)
-    url = "postgresql://lims@db.example/lims?sslmode=require"
+    url = "postgresql://db.example/lims?sslmode=require"
     got = []
     threads = [threading.Thread(target=lambda: got.append(db._pg_pool(url))) for _ in range(8)]
     for t in threads:
