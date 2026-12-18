@@ -127,7 +127,10 @@ STORAGE_EMULATOR_HOST = os.environ.get("STORAGE_EMULATOR_HOST") or None
 # Unset: the run page has no live view.
 RUN_FILES = os.environ.get("LIMS_RUN_FILES") or None
 # pVACview as a service (igi-automaton services/pvacview): run pages of ImmunoNX runs link to it. Unset: no links.
+# On Cloud Run it is "/pvacview/": the proxy in front of the LIMS (igi-automaton services/lims-front) serves pVACview
+# there to logged-in users, asking /pvacview-auth (lims/views/pvacview.py) for an ID token with this audience.
 PVACVIEW_URL = os.environ.get("LIMS_PVACVIEW_URL") or None
+PVACVIEW_AUDIENCE = os.environ.get("LIMS_PVACVIEW_AUDIENCE") or None    # the pVACview service's URL
 
 # Public demonstration instance: credentials shown on the login page, data rebuilt by
 # `flask demo-reset` or the /cron/demo-reset endpoint (Vercel cron with CRON_SECRET).
