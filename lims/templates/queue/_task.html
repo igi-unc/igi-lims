@@ -24,6 +24,11 @@
     <input name="reason" placeholder="why cancel it" size="24" required> <button type="submit" class="small secondary">Cancel workflow run</button></form></details>{% endif %}
 {%- if t.action and t.action.type == 'close_delivery' %}<details><summary class="small">Close the delivery unverified…</summary>
   <form class="qv" data-delivery="{{ t.action.delivery_id }}"><input name="reason" placeholder="e.g. vendor confirmed the run has no more files" size="34" required> <button type="submit" class="small secondary">Close</button></form></details>{% endif %}
+{%- if t.action and t.action.type == 'discard' %}<details><summary class="small">Discard the {{ t.action.files|length }} file{{ '' if t.action.files|length == 1 else 's' }} left in incoming…</summary>
+  <form class="qx" data-delivery="{{ t.action.delivery_id }}">
+    <p class="small muted">These reads were marked as belonging to no library when {{ t.action.delivery_id }} was confirmed. Discarding deletes them from the incoming bucket; it cannot be undone. Nothing in the data bucket changes.</p>
+    {% for f in t.action.files %}<label class="small"><input type="checkbox" name="paths" value="{{ f.path }}" checked> <code class="wrap">{{ f.path }}</code> <span class="muted">({{ f.size|filesizeformat }})</span></label><br>{% endfor %}
+    <input name="reason" placeholder="e.g. vendor's control library, not ours" size="34" required> <button type="submit" class="small secondary">Discard</button></form></details>{% endif %}
 {%- if t.action and t.action.type == 'withdraw' %}<details><summary class="small">Withdraw one of the {{ t.action.libraries|length }} {{ t.action.library_type }} libraries…</summary>
   {% for x in t.action.libraries %}<form class="qw qinline" data-library="{{ x.library_id }}"><span class="pl st-{{ x.state }}">{{ x.label }}</span>
     <input name="reason" placeholder="why it should not be used" size="22" required> <button type="submit" class="small secondary">Withdraw</button></form>{% endfor %}</details>{% endif %}

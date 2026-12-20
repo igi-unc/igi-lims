@@ -553,3 +553,52 @@ def test_files_that_do_not_fit_their_library_need_a_reason(app, worker, client, 
     with app.app_context():
         a = get_db().execute("SELECT * FROM audit_log WHERE table_name='library' AND action='confirm' AND reason IS NOT NULL").fetchone()
         assert "vendor confirmed" in a["reason"] and "doubts" in a["after_json"]
+
+
+def test_people_discard_reads_left_out_of_every_library(app, worker, client, tubes):
+    """Reads marked as belonging to no library stay in incoming; a person discards them with a reason, the worker is
+    told (discarded_at), the files_not_kept task closes once none is left, and the delivery can no longer be reopened."""
+    assert worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN).status_code == 201
+    worker.put("/api/deliveries/dlv-000001/files", json=files(*READS, state="verified"), headers=TOKEN)
+    assert worker.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
+    login(client, "bob")
+    left = [f"batch-1/{READS[2]}", f"batch-1/{READS[3]}"]
+    r = client.post("/deliveries/dlv-000001/confirm", json={"ignored": left, "libraries": [
+        {"files": [f"batch-1/{READS[0]}", f"batch-1/{READS[1]}"], "lims_number": tubes["DNA"], "library_type": "ad-wes-tumor"}]})
+    assert r.status_code == 200, r.get_json()
+    t = worker.post("/api/tasks", headers=TOKEN, json={"kind": "files_not_kept", "subject": {"type": "delivery", "id": "dlv-000001"},
+                                                        "dedupe_key": "files_not_kept:dlv-000001", "assignee_roles": ["admins"]})
+    tid = t.get_json()["task_id"]
+    page = client.get(f"/tasks/{tid}").get_data(as_text=True)
+    assert 'class="qx"' in page and READS[2] in page and READS[0] not in page
+
+    url = "/deliveries/dlv-000001/discard"
+    assert client.post(url, json={"paths": left}).status_code == 400                          # no reason
+    r = client.post(url, json={"paths": [f"batch-1/{READS[0]}"], "reason": "not ours"})       # a library's file
+    assert r.status_code == 400 and "left out" in r.get_json()["problems"][0]
+    assert worker.post(url, json={"paths": left, "reason": "x"}, headers=TOKEN).status_code in (302, 401, 403)
+
+    r = client.post(url, json={"paths": left[:1], "reason": "vendor's control library, not ours"})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["left"] == left[1:] and r.get_json()["tasks_closed"] == []
+    d = worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()
+    by = {f["incoming_path"]: f for f in d["files"]}
+    assert by[left[0]]["discarded_at"] and by[left[1]]["discarded_at"] is None and by[f"batch-1/{READS[0]}"]["discarded_at"] is None
+    assert client.post(url, json={"paths": left[:1], "reason": "again"}).status_code == 400   # already discarded
+
+    r = client.post(url, json={"paths": left[1:], "reason": "vendor's control library, not ours"})
+    assert r.status_code == 200 and r.get_json()["tasks_closed"] == [tid]
+    with app.app_context():
+        db = get_db()
+        rows = db.execute("SELECT * FROM audit_log WHERE table_name='delivery_file' AND action='discard'").fetchall()
+        assert len(rows) == 2 and {x["username"] for x in rows} == {"bob"}
+        with pytest.raises(A.Conflict, match="discarded"):
+            A.reopen_delivery(db, 1, "admin", "wrong association")
+
+
+def test_only_a_confirmed_delivery_has_files_to_discard(app, worker, client, tubes):
+    worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN)
+    worker.put("/api/deliveries/dlv-000001/files", json=files(READS[0]), headers=TOKEN)
+    login(client, "bob")
+    r = client.post("/deliveries/dlv-000001/discard", json={"paths": [f"batch-1/{READS[0]}"], "reason": "junk"})
+    assert r.status_code == 409

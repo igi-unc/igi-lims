@@ -172,6 +172,29 @@
        function (f) { return "Task " + f.getAttribute("data-task") + " closed."; });
   // Assign, take, snooze, wake, ping, cancel a run, add a note: the form names its route and its success message.
   wire("form.qa", function (f) { return f.getAttribute("data-url"); }, function (f) { return f.getAttribute("data-done"); });
+  // Discard reads left out of a confirmed delivery: the ticked files, after a confirm (the worker deletes them).
+  document.querySelectorAll("form.qx").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var id = form.getAttribute("data-delivery"), paths = [];
+      form.querySelectorAll("input[name=paths]:checked").forEach(function (c) { paths.push(c.value); });
+      var box = form.querySelector(".flash") || document.createElement("div");
+      box.className = "flash error";
+      form.appendChild(box);
+      box.hidden = true;
+      if (!paths.length) { show(box, ["Tick at least one file."]); return; }
+      if (!window.confirm("Discard " + paths.length + " file(s) of " + id + "? The worker deletes them from the " +
+                          "incoming bucket. This cannot be undone.")) return;
+      var button = form.querySelector("button");
+      button.disabled = true;
+      post("/deliveries/" + id + "/discard", {paths: paths, reason: form.querySelector("input[name=reason]").value.trim()})
+        .then(function (res) {
+          button.disabled = false;
+          if (res.ok) done(paths.length + " file(s) of " + id + " discarded; the worker deletes them within a few minutes.");
+          else show(box, problems(res));
+        });
+    });
+  });
   wire("form.qv", function (f) { return "/deliveries/" + f.getAttribute("data-delivery") + "/close"; },
        function (f) { return "Delivery " + f.getAttribute("data-delivery") + " closed without full verification."; });
 })();
