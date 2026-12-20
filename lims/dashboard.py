@@ -313,6 +313,12 @@ def task_view(conn, t, now, types):
         d = conn.execute("SELECT state FROM delivery WHERE id=?", (A.parse("d", did),)).fetchone()
         if kind == "delivery_incomplete" and d is not None and d["state"] == "incomplete":
             t["action"] = {"type": "close_delivery", "delivery_id": did}
+        if kind == "files_not_kept" and d is not None and d["state"] == "associated":
+            files = [{"path": f["incoming_path"], "size": f["size"]} for f in conn.execute(
+                "SELECT incoming_path, size FROM delivery_file WHERE delivery_id=? AND ignored=1 AND data_name IS NULL "
+                "AND state != 'promoted' AND discarded_at IS NULL ORDER BY incoming_path", (A.parse("d", did),))]
+            if files:
+                t["action"] = {"type": "discard", "delivery_id": did, "files": files}
     elif subj["type"] == "library":
         row = conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
                            "WHERE l.id=?", (int(subj["id"]),)).fetchone()

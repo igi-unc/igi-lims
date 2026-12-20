@@ -249,7 +249,7 @@ def _file_dict(f):
             "computed_md5": f["computed_md5"], "vendor_md5": f["vendor_md5"], "state": f["state"],
             "data_uri": f["data_uri"], "is_reads": bool(f["is_reads"]), "manifest_path": f["manifest_path"],
             "ignored": bool(f["ignored"]), "library_id": f["library_id"], "canonical_name": f["canonical_name"],
-            "data_name": f["data_name"], "updated_at": f["updated_at"]}
+            "data_name": f["data_name"], "discarded_at": f["discarded_at"], "updated_at": f["updated_at"]}
 
 
 def delivery_detail(conn, delivery_id):
@@ -1872,6 +1872,45 @@ def close_unverified(conn, delivery_id, user, reason):
     return delivery_dict(conn, _delivery_row(conn, d["id"]))
 
 
+def left_out_files(conn, delivery_id):
+    """Reads of a confirmed delivery that a person marked as belonging to no library and nobody has discarded yet.
+    They stay in the incoming bucket (the worker opens a files_not_kept task for them) until discarded."""
+    return [f["incoming_path"] for f in conn.execute(
+        "SELECT incoming_path FROM delivery_file WHERE delivery_id=? AND ignored=1 AND data_name IS NULL "
+        "AND state != 'promoted' AND discarded_at IS NULL ORDER BY incoming_path", (delivery_id,))]
+
+
+def discard_files(conn, delivery_id, user, paths, reason):
+    """A person discards reads left out of a confirmed delivery. The LIMS records who, when and why; the worker then
+    deletes those objects from the incoming bucket (only the generation that was confirmed). Nothing is copied to
+    the data bucket and nothing there is touched. When no left-out file remains, the delivery's files_not_kept task
+    is closed."""
+    reason = _need_reason(reason)
+    d = _delivery_row(conn, delivery_id)
+    did = fmt("d", d["id"])
+    if d["state"] != "associated":
+        raise Conflict("only files of a confirmed delivery can be discarded")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+        raise Invalid("choose at least one file to discard")
+    waiting = set(left_out_files(conn, d["id"]))
+    problems = [f"{p!r} is not a file of {did} left out of every library" for p in dict.fromkeys(paths) if p not in waiting]
+    if problems:
+        raise Invalid(problems)
+    stamp = now()
+    for p in dict.fromkeys(paths):
+        conn.execute("UPDATE delivery_file SET discarded_at=?, discarded_by=?, discard_reason=? "
+                     "WHERE delivery_id=? AND incoming_path=?", (stamp, user, reason, d["id"], p))
+        _audit(conn, "delivery_file", f"{did}:{p}", "discard", user, before={"discarded": False},
+               after={"discarded": True}, reason=reason)
+    closed = []
+    if not left_out_files(conn, d["id"]):
+        for t in conn.execute("SELECT id FROM task WHERE kind='files_not_kept' AND subject_type='delivery' "
+                              "AND subject_id=? AND state='open'", (did,)).fetchall():
+            closed.append(close_task(conn, t["id"], user, f"left-out files discarded: {reason}")["task_id"])
+    return {"delivery": delivery_dict(conn, _delivery_row(conn, d["id"])), "discarded": len(set(paths)),
+            "left": left_out_files(conn, d["id"]), "tasks_closed": closed}
+
+
 def withdraw_library(conn, library_id, user, reason):
     """Undo an association: no future run uses the library, past runs are flagged, its data_file rows are removed
     (soft delete). Objects in the data bucket are never touched."""
@@ -1985,6 +2024,11 @@ def reopen_delivery(conn, delivery_id, actor, reason):
     did = fmt("d", d["id"])
     if d["state"] != "associated":
         raise Conflict("only a confirmed delivery can be reopened")
+    gone = conn.execute("SELECT count(*) AS n FROM delivery_file WHERE delivery_id=? AND discarded_at IS NOT NULL",
+                        (d["id"],)).fetchone()["n"]
+    if gone:
+        raise Conflict(f"{gone} of its files were discarded and deleted from the incoming bucket; a new confirmation "
+                       "could not place them")
     made = [x["id"] for x in conn.execute("SELECT id FROM library WHERE delivery_id=? AND submitted_at IS NULL", (d["id"],))]
     if made:
         raise Conflict("the confirmation created libraries " + ", ".join(_names(conn, made))

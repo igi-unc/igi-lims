@@ -1,8 +1,8 @@
 """People's automation actions: browser session only, never a token (build spec, Contracts > LIMS API additions).
 
-Recording a sequencing submission, confirming a delivery, closing one unverified, withdrawing a library, bypassing a gate, pausing or resuming
-automation, and launching, retrying or cancelling a run. Each needs the user or admin role (pausing: admin) and
-is recorded in the audit log, a bypass also as a bypass row. The forms that call these arrive with the LIMS pages
+Recording a sequencing submission, confirming a delivery, closing one unverified, discarding the reads left out of
+one, withdrawing a library, bypassing a gate, pausing or resuming automation, and launching, retrying or cancelling
+a run. Each needs the user or admin role (pausing: admin) and is recorded in the audit log, a bypass also as a bypass row. The forms that call these arrive with the LIMS pages
 (WP3); until then they take a JSON body or form fields and answer in JSON.
 """
 import functools
@@ -83,6 +83,14 @@ def confirm_delivery(conn, user, d, did):
 @action
 def close_delivery(conn, user, d, did):
     return A.close_unverified(conn, A.parse("d", did), user, d.get("reason"))
+
+
+@bp.route("/deliveries/<did>/discard", methods=("POST",))
+@writer_required
+@action
+def discard_files(conn, user, d, did):
+    """Discard reads left out of every library at confirmation: {paths: [incoming_path], reason}."""
+    return A.discard_files(conn, A.parse("d", did), user, d.get("paths"), d.get("reason"))
 
 
 @bp.route("/libraries/<int:library_id>/withdraw", methods=("POST",))
