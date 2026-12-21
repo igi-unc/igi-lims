@@ -183,18 +183,22 @@
       form.appendChild(box);
       box.hidden = true;
       if (!paths.length) { show(box, ["Tick at least one file."]); return; }
-      if (!window.confirm("Discard " + paths.length + " file(s) of " + id + "? The worker deletes them from the " +
-                          "incoming bucket. This cannot be undone.")) return;
+      var days = form.getAttribute("data-days");
+      if (!window.confirm("Discard " + paths.length + " file(s) of " + id + "? They are deleted from the incoming " +
+                          "bucket after " + days + " days. Until then you can keep them from the Queue.")) return;
       var button = form.querySelector("button");
       button.disabled = true;
       post("/deliveries/" + id + "/discard", {paths: paths, reason: form.querySelector("input[name=reason]").value.trim()})
         .then(function (res) {
           button.disabled = false;
-          if (res.ok) done(paths.length + " file(s) of " + id + " discarded; the worker deletes them within a few minutes.");
+          if (res.ok) done(paths.length + " file(s) of " + id + " discarded; they are deleted after " +
+                           res.body.delete_after.slice(0, 16).replace("T", " ") + " UTC.");
           else show(box, problems(res));
         });
     });
   });
+  wire("form.qk", function (f) { return "/deliveries/" + f.getAttribute("data-delivery") + "/keep"; },
+       function (f) { return "File of " + f.getAttribute("data-delivery") + " kept; it is no longer scheduled for deletion."; });
   wire("form.qv", function (f) { return "/deliveries/" + f.getAttribute("data-delivery") + "/close"; },
        function (f) { return "Delivery " + f.getAttribute("data-delivery") + " closed without full verification."; });
 })();

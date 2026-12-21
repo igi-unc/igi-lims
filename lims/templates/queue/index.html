@@ -157,6 +157,24 @@
 </div>
 {% endif %}
 
+{% if q.discards %}
+<div class="card" id="discards">
+<h2>Scheduled for deletion</h2>
+<p class="muted small">Reads left out of every library that someone discarded. Each is deleted from the incoming bucket at the time shown. Until an hour before then, <b>Keep</b> undoes the discard and the file waits for a decision again.</p>
+<table class="compact">
+<thead><tr><th>Delivery</th><th>File</th><th class="num">Size</th><th>Discarded by</th><th>Reason</th><th>Deleted after</th>{% if can_act %}<th></th>{% endif %}</tr></thead>
+<tbody>
+{% for x in q.discards %}
+<tr>
+  <td><code>{{ x.delivery_id }}</code></td><td><code class="wrap">{{ x.path }}</code></td><td class="num">{{ x.size|filesizeformat }}</td>
+  <td>{{ x.discarded_by }}</td><td class="small">{{ x.reason }}</td><td class="small">{{ x.delete_after[:16]|replace('T', ' ') }} UTC</td>
+  {% if can_act %}<td>{% if x.undoable %}<form class="qk qinline" data-delivery="{{ x.delivery_id }}"><input type="hidden" name="path" value="{{ x.path }}"><button type="submit" class="small secondary">Keep</button></form>{% else %}<span class="muted small">too late to keep</span>{% endif %}</td>{% endif %}
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% endif %}
+
 {% if q.arriving %}
 <div class="card">
 <h2>Arriving</h2>

@@ -249,7 +249,8 @@ def _file_dict(f):
             "computed_md5": f["computed_md5"], "vendor_md5": f["vendor_md5"], "state": f["state"],
             "data_uri": f["data_uri"], "is_reads": bool(f["is_reads"]), "manifest_path": f["manifest_path"],
             "ignored": bool(f["ignored"]), "library_id": f["library_id"], "canonical_name": f["canonical_name"],
-            "data_name": f["data_name"], "discarded_at": f["discarded_at"], "updated_at": f["updated_at"]}
+            "data_name": f["data_name"], "discarded_at": f["discarded_at"],
+            "discard_after": f["discard_after"], "updated_at": f["updated_at"]}
 
 
 def delivery_detail(conn, delivery_id):
@@ -1880,11 +1881,28 @@ def left_out_files(conn, delivery_id):
         "AND state != 'promoted' AND discarded_at IS NULL ORDER BY incoming_path", (delivery_id,))]
 
 
+DISCARD_GRACE_DAYS = 7          # LIMS_DISCARD_GRACE_DAYS overrides
+DISCARD_FINAL_HOURS = 1         # this close to the deadline, a discard can no longer be undone (the worker may be deleting)
+
+
+def discard_grace():
+    return timedelta(days=float(os.environ.get("LIMS_DISCARD_GRACE_DAYS", DISCARD_GRACE_DAYS)))
+
+
+def _undoable(f, at=None):
+    """A discarded file whose deletion is still far enough off to undo."""
+    if not f["discarded_at"] or not f["discard_after"]:
+        return False
+    at = at or datetime.now(timezone.utc)
+    return at < datetime.fromisoformat(f["discard_after"].replace("Z", "+00:00")) - timedelta(hours=DISCARD_FINAL_HOURS)
+
+
 def discard_files(conn, delivery_id, user, paths, reason):
-    """A person discards reads left out of a confirmed delivery. The LIMS records who, when and why; the worker then
-    deletes those objects from the incoming bucket (only the generation that was confirmed). Nothing is copied to
-    the data bucket and nothing there is touched. When no left-out file remains, the delivery's files_not_kept task
-    is closed."""
+    """A person discards reads left out of a confirmed delivery. The LIMS records who, when and why, and sets
+    discard_after, the end of a grace period (default 7 days); after it the worker deletes those objects from the
+    incoming bucket (only the generation that was confirmed). Until shortly before then, Keep (keep_files) or reopening
+    the delivery undoes the discard. Nothing is copied to the data bucket and nothing there is touched. When no
+    left-out file remains, the delivery's files_not_kept task is closed."""
     reason = _need_reason(reason)
     d = _delivery_row(conn, delivery_id)
     did = fmt("d", d["id"])
@@ -1896,19 +1914,60 @@ def discard_files(conn, delivery_id, user, paths, reason):
     problems = [f"{p!r} is not a file of {did} left out of every library" for p in dict.fromkeys(paths) if p not in waiting]
     if problems:
         raise Invalid(problems)
-    stamp = now()
+    at = datetime.now(timezone.utc)
+    stamp, after = at.strftime("%Y-%m-%dT%H:%M:%SZ"), (at + discard_grace()).strftime("%Y-%m-%dT%H:%M:%SZ")
     for p in dict.fromkeys(paths):
-        conn.execute("UPDATE delivery_file SET discarded_at=?, discarded_by=?, discard_reason=? "
-                     "WHERE delivery_id=? AND incoming_path=?", (stamp, user, reason, d["id"], p))
+        conn.execute("UPDATE delivery_file SET discarded_at=?, discarded_by=?, discard_reason=?, discard_after=? "
+                     "WHERE delivery_id=? AND incoming_path=?", (stamp, user, reason, after, d["id"], p))
         _audit(conn, "delivery_file", f"{did}:{p}", "discard", user, before={"discarded": False},
-               after={"discarded": True}, reason=reason)
+               after={"discarded": True, "delete_after": after}, reason=reason)
     closed = []
     if not left_out_files(conn, d["id"]):
         for t in conn.execute("SELECT id FROM task WHERE kind='files_not_kept' AND subject_type='delivery' "
                               "AND subject_id=? AND state='open'", (did,)).fetchall():
             closed.append(close_task(conn, t["id"], user, f"left-out files discarded: {reason}")["task_id"])
     return {"delivery": delivery_dict(conn, _delivery_row(conn, d["id"])), "discarded": len(set(paths)),
-            "left": left_out_files(conn, d["id"]), "tasks_closed": closed}
+            "delete_after": after, "left": left_out_files(conn, d["id"]), "tasks_closed": closed}
+
+
+def _clear_discard(conn, did, f, user, reason, action):
+    conn.execute("UPDATE delivery_file SET discarded_at=NULL, discarded_by=NULL, discard_reason=NULL, discard_after=NULL "
+                 "WHERE id=?", (f["id"],))
+    _audit(conn, "delivery_file", f"{did}:{f['incoming_path']}", action, user,
+           before={"discarded": True, "delete_after": f["discard_after"]}, after={"discarded": False}, reason=reason)
+
+
+def keep_files(conn, delivery_id, user, paths, reason=None):
+    """Undo discards before their grace period ends: the files are left-out reads again (the worker opens a new
+    files_not_kept task for them)."""
+    reason = (reason or "").strip()[:2000] or None
+    d = _delivery_row(conn, delivery_id)
+    did = fmt("d", d["id"])
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+        raise Invalid("choose at least one file to keep")
+    files = {f["incoming_path"]: f for f in conn.execute("SELECT * FROM delivery_file WHERE delivery_id=?", (d["id"],))}
+    problems = []
+    for p in dict.fromkeys(paths):
+        f = files.get(p)
+        if f is None or not f["discarded_at"]:
+            problems.append(f"{p!r} is not a discarded file of {did}")
+        elif not _undoable(f):
+            problems.append(f"{p!r} is due to be deleted at {f['discard_after']}; it can no longer be kept")
+    if problems:
+        raise Invalid(problems)
+    for p in dict.fromkeys(paths):
+        _clear_discard(conn, did, files[p], user, reason, "keep")
+    return {"delivery": delivery_dict(conn, _delivery_row(conn, d["id"])), "kept": len(set(paths)),
+            "left": left_out_files(conn, d["id"])}
+
+
+def pending_discards(conn):
+    """Discarded files not yet past their deadline, soonest first, for the Queue."""
+    return [{"delivery_id": fmt("d", f["delivery_id"]), "path": f["incoming_path"], "size": f["size"],
+             "discarded_by": f["discarded_by"], "reason": f["discard_reason"], "delete_after": f["discard_after"],
+             "undoable": _undoable(f)}
+            for f in conn.execute("SELECT * FROM delivery_file WHERE discarded_at IS NOT NULL AND discard_after > ? "
+                                  "ORDER BY discard_after, delivery_id, incoming_path", (now(),))]
 
 
 def withdraw_library(conn, library_id, user, reason):
@@ -2024,15 +2083,18 @@ def reopen_delivery(conn, delivery_id, actor, reason):
     did = fmt("d", d["id"])
     if d["state"] != "associated":
         raise Conflict("only a confirmed delivery can be reopened")
-    gone = conn.execute("SELECT count(*) AS n FROM delivery_file WHERE delivery_id=? AND discarded_at IS NOT NULL",
-                        (d["id"],)).fetchone()["n"]
+    discarded = conn.execute("SELECT * FROM delivery_file WHERE delivery_id=? AND discarded_at IS NOT NULL",
+                             (d["id"],)).fetchall()
+    gone = [f for f in discarded if not _undoable(f)]
     if gone:
-        raise Conflict(f"{gone} of its files were discarded and deleted from the incoming bucket; a new confirmation "
-                       "could not place them")
+        raise Conflict(f"{len(gone)} of its files were discarded and are deleted (or about to be) from the incoming "
+                       "bucket; a new confirmation could not place them")
     made = [x["id"] for x in conn.execute("SELECT id FROM library WHERE delivery_id=? AND submitted_at IS NULL", (d["id"],))]
     if made:
         raise Conflict("the confirmation created libraries " + ", ".join(_names(conn, made))
                        + "; reopening would leave their LIB records behind")
+    for f in discarded:                            # still in their grace period: reopening keeps them
+        _clear_discard(conn, did, f, actor, f"delivery reopened: {reason}", "keep")
     libs, run_ids, counts = _undo_association(conn, d, actor)
     counts.pop("_drop_tasks")
     counts["files"] = conn.execute("UPDATE delivery_file SET library_id=NULL, canonical_name=NULL, ignored=0 "

@@ -276,7 +276,7 @@ ADDED_COLUMNS = [("account", "slack_user_id", "TEXT"), ("data_file", "library_id
                  ("participant", "oncotree_code", "TEXT"),
                  ("library", "topup_of", "INTEGER REFERENCES library(id)"), ("delivery_file", "data_name", "TEXT"),
                  ("delivery_file", "discarded_at", "TEXT"), ("delivery_file", "discarded_by", "TEXT"),
-                 ("delivery_file", "discard_reason", "TEXT")]
+                 ("delivery_file", "discard_reason", "TEXT"), ("delivery_file", "discard_after", "TEXT")]
 
 
 def _add_columns(conn):

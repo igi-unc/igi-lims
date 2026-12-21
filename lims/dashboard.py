@@ -318,7 +318,8 @@ def task_view(conn, t, now, types):
                 "SELECT incoming_path, size FROM delivery_file WHERE delivery_id=? AND ignored=1 AND data_name IS NULL "
                 "AND state != 'promoted' AND discarded_at IS NULL ORDER BY incoming_path", (A.parse("d", did),))]
             if files:
-                t["action"] = {"type": "discard", "delivery_id": did, "files": files}
+                t["action"] = {"type": "discard", "delivery_id": did, "files": files,
+                               "grace_days": f"{A.discard_grace().total_seconds() / 86400:g}"}
     elif subj["type"] == "library":
         row = conn.execute("SELECT l.*, s.serial, s.participant_id FROM library l LEFT JOIN sample s ON s.sample_id = l.sample_id "
                            "WHERE l.id=?", (int(subj["id"]),)).fetchone()
@@ -475,7 +476,7 @@ def queue(conn, now=None):
     tasks = [t for t in every if not t["snoozed"]]
     snoozed = [t for t in every if t["snoozed"]]
     return {"generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deliveries": deliveries, "from_vendor": from_vendor,
-            "arriving": arriving,
+            "arriving": arriving, "discards": A.pending_discards(conn),
             "blocked": blocked, "tasks": tasks, "snoozed": snoozed, "owners": A.task_owners(conn),
             "run_reasons": [r["meaning"] for r in A.run_reasons(conn)],
             "library_types": sorted(types), "count": len(deliveries) + len(blocked) + len(tasks)}

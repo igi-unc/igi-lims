@@ -93,6 +93,15 @@ def discard_files(conn, user, d, did):
     return A.discard_files(conn, A.parse("d", did), user, d.get("paths"), d.get("reason"))
 
 
+@bp.route("/deliveries/<did>/keep", methods=("POST",))
+@writer_required
+@action
+def keep_files(conn, user, d, did):
+    """Undo discards still in their grace period: {paths: [incoming_path], reason?}."""
+    paths = d.get("paths") if "paths" in d else ([d["path"]] if d.get("path") else None)    # the Queue's Keep sends one path
+    return A.keep_files(conn, A.parse("d", did), user, paths, d.get("reason"))
+
+
 @bp.route("/libraries/<int:library_id>/withdraw", methods=("POST",))
 @writer_required
 @action

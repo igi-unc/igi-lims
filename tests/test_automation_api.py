@@ -556,8 +556,9 @@ def test_files_that_do_not_fit_their_library_need_a_reason(app, worker, client, 
 
 
 def test_people_discard_reads_left_out_of_every_library(app, worker, client, tubes):
-    """Reads marked as belonging to no library stay in incoming; a person discards them with a reason, the worker is
-    told (discarded_at), the files_not_kept task closes once none is left, and the delivery can no longer be reopened."""
+    """Reads marked as belonging to no library stay in incoming; a person discards them with a reason. The worker is
+    told when it may delete them (discard_after, 7 days on); the files_not_kept task closes once none is left. Until
+    an hour before the deadline, Keep or reopening the delivery undoes a discard; after that both are refused."""
     assert worker.post("/api/deliveries", json={"vendor": "VND-A", "folder": "batch-1"}, headers=TOKEN).status_code == 201
     worker.put("/api/deliveries/dlv-000001/files", json=files(*READS, state="verified"), headers=TOKEN)
     assert worker.patch("/api/deliveries/dlv-000001", json={"state": "awaiting_association"}, headers=TOKEN).status_code == 200
@@ -588,12 +589,41 @@ def test_people_discard_reads_left_out_of_every_library(app, worker, client, tub
 
     r = client.post(url, json={"paths": left[1:], "reason": "vendor's control library, not ours"})
     assert r.status_code == 200 and r.get_json()["tasks_closed"] == [tid]
+    from datetime import datetime, timedelta, timezone
+    after = datetime.fromisoformat(by[left[0]]["discard_after"].replace("Z", "+00:00"))
+    assert timedelta(days=6, hours=23) < after - datetime.now(timezone.utc) <= timedelta(days=7)
     with app.app_context():
         db = get_db()
         rows = db.execute("SELECT * FROM audit_log WHERE table_name='delivery_file' AND action='discard'").fetchall()
         assert len(rows) == 2 and {x["username"] for x in rows} == {"bob"}
+
+    queue = client.get("/queue/").get_data(as_text=True)                  # both listed, each with Keep
+    assert "Scheduled for deletion" in queue and queue.count('class="qk qinline"') == 2
+    r = client.post("/deliveries/dlv-000001/keep", json={"path": left[0]})  # the Queue's form: one path
+    assert r.status_code == 200 and r.get_json()["left"] == left[:1], r.get_json()
+    assert worker.get("/api/deliveries/dlv-000001", headers=TOKEN).get_json()["files"][2]["discarded_at"] is None
+    assert client.post("/deliveries/dlv-000001/keep", json={"paths": left[:1]}).status_code == 400   # not discarded now
+
+    with app.app_context():                     # an hour before the deadline it is too late to keep or reopen
+        db = get_db()
+        soon = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.execute("UPDATE delivery_file SET discard_after=? WHERE incoming_path=?", (soon, left[1]))
+        db.execute("UPDATE library SET submitted_at='2026-11-01T00:00:00Z' WHERE delivery_id=1")   # reopenable
+        db.commit()
+    r = client.post("/deliveries/dlv-000001/keep", json={"paths": left[1:]})
+    assert r.status_code == 400 and "no longer be kept" in r.get_json()["problems"][0]
+    assert "too late to keep" in client.get("/queue/").get_data(as_text=True)
+    with app.app_context():
+        db = get_db()
         with pytest.raises(A.Conflict, match="discarded"):
             A.reopen_delivery(db, 1, "admin", "wrong association")
+        later = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.execute("UPDATE delivery_file SET discard_after=? WHERE incoming_path=?", (later, left[1]))
+        A.reopen_delivery(db, 1, "admin", "wrong association")          # in its grace period: reopening keeps it
+        db.commit()
+        f = db.execute("SELECT * FROM delivery_file WHERE incoming_path=?", (left[1],)).fetchone()
+        assert f["discarded_at"] is None and f["discard_after"] is None and f["ignored"] == 0
+        assert db.execute("SELECT count(*) FROM audit_log WHERE table_name='delivery_file' AND action='keep'").fetchone()[0] == 2
 
 
 def test_only_a_confirmed_delivery_has_files_to_discard(app, worker, client, tubes):

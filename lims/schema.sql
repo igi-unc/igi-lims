@@ -378,8 +378,9 @@ CREATE TABLE IF NOT EXISTS delivery_file (
     data_name        TEXT,                            -- its name under deliveries/<delivery>/ in the data bucket, set on
                                                       -- confirmation; the worker copies it there (null: stays put)
     discarded_at     TEXT,                            -- a person discarded these left-out reads; the worker deletes them
-    discarded_by     TEXT,                            -- from the incoming bucket
-    discard_reason   TEXT,
+    discarded_by     TEXT,                            -- from the incoming bucket once discard_after has passed (a
+    discard_reason   TEXT,                            -- grace period during which Keep or a reopening undoes it)
+    discard_after    TEXT,
     updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     UNIQUE (delivery_id, incoming_path)
 );
