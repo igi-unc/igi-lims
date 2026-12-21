@@ -14,7 +14,8 @@ The page shows these sections, top to bottom. A section only appears when it has
 2. **Blocked libraries**: libraries that failed QC or the identity check.
 3. **Open tasks**: everything else, with snoozed tasks folded away at the bottom.
 4. **Waiting on the vendor**: uploads that stopped before every listed file arrived. See [Deliveries](/help/deliveries).
-5. **Arriving**: deliveries still being checked. Nothing to do here.
+5. **Scheduled for deletion**: discarded files waiting out their 7 days, each with a **Keep** button. See [Deliveries](/help/deliveries#changing-your-mind).
+6. **Arriving**: deliveries still being checked. Nothing to do here.
 
 ## Who can do what
 
@@ -119,7 +120,7 @@ Until the LIMS is connected to Slack, messages wait on the task page as "waiting
 | file unlisted (`file_unlisted`) | A file arrived that is not in any manifest. | Check with the vendor whether it belongs to the delivery. |
 | promotion failed (`promotion_failed`) | A verified file could not be copied into the data bucket after confirmation (it changed, disappeared, or the copy did not match). | Tell an admin. |
 | checksum failed (`checksum_failed`) | The job that reads a large file's checksum failed. | Tell an admin. |
-| files not kept (`files_not_kept`) | Reads marked as belonging to no library at confirmation are still in the incoming bucket. | Use **Discard the N files left in incoming…** to delete them, with a reason. This cannot be undone. See [Deliveries](/help/deliveries). |
+| files not kept (`files_not_kept`) | Reads marked as belonging to no library at confirmation are still in the incoming bucket. | Use **Discard the N files left in incoming…**, with a reason. They are deleted 7 days later; until then **Keep** under **Scheduled for deletion** undoes it. See [Deliveries](/help/deliveries). |
 | identity failed (`identity_failed`) | QC found that a library does not match the participant's other libraries (same-person check FAIL). The library is blocked. Assigned to admins. | Check the tube and delivery for a mix-up. Then re-run QC, admit, or withdraw the library under **Blocked libraries**. |
 | library blocked (`library_blocked`) | A library that runs already used became blocked. Those runs are flagged. | Open the library from **Go to:** and decide under **Blocked libraries**. Review the flagged runs. See [Runs and results](/help/runs). |
 | library withdrawn (`library_withdrawn`) | A library that runs already used was withdrawn. Those runs are flagged. | Review the flagged runs; decide whether to run the workflow again without it. |

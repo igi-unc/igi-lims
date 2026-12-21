@@ -97,7 +97,7 @@ The confirmed libraries are listed on the participant's page. See [Samples and t
 
 ### If a confirmation was wrong
 
-You cannot undo a confirmation on a LIMS page. If files were confirmed to the wrong library, raise it with an admin.
+You cannot undo a confirmation on a LIMS page. If files were confirmed to the wrong library, raise it with an admin. An admin can't reopen a delivery once any of its discarded files have been deleted.
 
 ## Closing a delivery that never completes
 
@@ -113,7 +113,7 @@ The page offers this only for an incomplete delivery. For a delivery with no che
 
 ## Files left out of a delivery
 
-After you confirm a delivery with ignored reads, the worker opens a task, "files were left out of a delivery" (its **Kind** on the Task Queue reads "files not kept"). The files stay in the upload area until someone discards them; nothing deletes them on a timer.
+After you confirm a delivery with ignored reads, the worker opens a task, "files were left out of a delivery" (its **Kind** on the Task Queue reads "files not kept"). The files stay in the upload area until someone discards them. Nothing deletes them on a timer until they are discarded.
 
 To discard them:
 
@@ -123,7 +123,13 @@ To discard them:
 4. Write a reason, for example "vendor's control library, not ours". A reason is required.
 5. Click **Discard**, then confirm the dialog.
 
-The worker deletes the ticked files from the upload area within a few minutes. This cannot be undone. Nothing in the data bucket changes. Your reason is recorded, and when no left-out file remains the task closes by itself.
+Discarded files wait 7 days before the worker deletes them from the upload area. Nothing in the data bucket changes. Your reason is recorded, and when no left-out file remains the task closes by itself.
+
+### Changing your mind
+
+Until they are deleted, discarded files are listed on the Task Queue under **Scheduled for deletion**, with who discarded them, the reason and when they will go. To undo a discard, click **Keep** on that file's row. The file is a left-out read again, and the worker opens a new "files were left out of a delivery" task for it.
+
+**Keep** works until an hour before the deletion time; after that the row says "too late to keep". If a delivery is reopened while its discarded files are still waiting, they are kept too.
 
 ## Who can do what
 
