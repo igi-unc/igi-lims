@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Help · IGI LIMS{% endblock %}
+{% block content %}
+<h1>Help</h1>
+<div class="card help">
+  <p>Guides to working in the LIMS. Each one follows a piece of work from start to finish.</p>
+  <ul class="help-list">
+  {% for slug, title, summary in guides %}<li><a href="{{ url_for('help.page', slug=slug) }}">{{ title }}</a><br><span class="muted small">{{ summary }}</span></li>
+  {% endfor %}</ul>
+</div>
+{% endblock %}

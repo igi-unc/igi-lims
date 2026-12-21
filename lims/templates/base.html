@@ -38,6 +38,7 @@
     <a href="{{ url_for('admin.audit_log') }}">Audit</a>
     <a href="{{ url_for('printing.jobs') }}">Print queue</a>
     <span class="nav-sep" aria-hidden="true">|</span>
+    <a href="{{ url_for('help.index') }}">Help</a>
   </nav>
   <form class="jump" action="{{ url_for('main.go') }}" method="get">
     <input type="text" name="q" placeholder="Scan or type a sample ID, LIMS number or participant" autocomplete="off">
