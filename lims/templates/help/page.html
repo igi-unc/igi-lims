@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · Help · IGI LIMS{% endblock %}
+{% block content %}
+<div class="help-wrap">
+  <aside class="help-toc small"><a href="{{ url_for('help.index') }}">Help</a>
+    <ul>{% for s, t in guides %}<li>{% if s == slug %}<b>{{ t }}</b>{% else %}<a href="{{ url_for('help.page', slug=s) }}">{{ t }}</a>{% endif %}</li>{% endfor %}</ul>
+  </aside>
+  <article class="card help">{{ html|safe }}</article>
+</div>
+{% endblock %}

@@ -247,3 +247,12 @@ tr.row-warn td:first-child { border-left:3px solid var(--warn); } tr.row-fail td
 nav.toc { margin:10px 0; }
 ul.files { margin:6px 0 0; padding-left:18px; }
 form.filters { display:flex; gap:14px; margin-bottom:12px; }
+
+/* Help pages (lims/help/*.md) */
+.help-wrap { display:grid; grid-template-columns: 200px 1fr; gap:14px; align-items:start; } @media (max-width:900px){ .help-wrap{grid-template-columns:1fr;} }
+.help-toc { position:sticky; top:12px; } .help-toc ul { padding-left:16px; margin:6px 0; } .help-toc li { margin:4px 0; }
+.help { max-width:860px; line-height:1.5; } .help h1 { margin-top:0; } .help h2 { margin-top:26px; border-bottom:1px solid var(--line); padding-bottom:4px; }
+.help h3 { margin-top:18px; } .help img { max-width:100%; border:1px solid var(--line); border-radius:4px; margin:6px 0; }
+.help table { border-collapse:collapse; margin:8px 0; } .help th, .help td { border:1px solid var(--line); padding:4px 8px; text-align:left; vertical-align:top; }
+.help blockquote { margin:10px 0; padding:6px 12px; border-left:3px solid var(--line); background:#f7f8fa; }
+.help-list li { margin:8px 0; }
